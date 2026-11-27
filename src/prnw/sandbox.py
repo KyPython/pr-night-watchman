@@ -1,134 +1,261 @@
-"""Container runner (spec sections 5 and 7).
+"""Hardened disposable container runner and runner-argv boundary (spec sections 5 & 7, R04)."""
+from __future__ import annotations
 
-`build_run_argv` is the only place a container command is made. It takes a check id, never a command or an
-environment, and it starts no process. Containers start only through the `docker` command found on PATH.
-"""
 import re
 import subprocess
 import threading
 import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
 
-from .policy import ID_RE, IMAGE_RE
+from .canon import sha256_hex
+from .policy import Policy, PolicyInvalid, load_policy_dict
+from .redact import redact_text
 
-RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}")
-WORKDIR = "/work"
+EXCERPT_LIMIT = 8192
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
 class PolicyDenied(Exception):
-    pass
+    """Raised by build_run_argv when check_id, image, snapshot, or run_id violates policy."""
 
 
-class Cancelled(Exception):
-    pass
+class SandboxUnavailable(Exception):
+    """Raised when the container runtime is unreachable or does not hold the pinned image digest."""
 
 
-def build_run_argv(policy, check_id, snapshot, run_id):
-    if not isinstance(policy, dict):
-        raise PolicyDenied("the policy is not a mapping")
-    image = policy.get("image")
-    if not isinstance(image, str) or not IMAGE_RE.fullmatch(image):
-        raise PolicyDenied("the policy image is not a digest reference")
-    if not isinstance(check_id, str) or not ID_RE.fullmatch(check_id):
-        raise PolicyDenied("the check id is not a valid identifier")
-    check = next((c for c in policy.get("checks", []) if isinstance(c, dict) and c.get("id") == check_id), None)
-    if check is None:
-        raise PolicyDenied("the check %r is not in the policy" % check_id)
-    if not isinstance(run_id, str) or not RUN_RE.fullmatch(run_id):
-        raise PolicyDenied("the run id is not valid")
-    if not isinstance(snapshot, str) or not snapshot or any(ch in snapshot for ch in ":\n\r\x00"):
-        raise PolicyDenied("the snapshot path is not valid")
-    lim = policy["limits"]
-    argv = ["docker", "run", "--name", "prnw-%s-%s" % (run_id, check_id), "--label", "prnw.run_id=%s" % run_id,
-            "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user", "65534:65534",
-            "--tmpfs", "/tmp:rw,noexec,nosuid,size=%s" % lim["tmpfs_size"], "--cpus=%s" % lim["cpus"],
-            "--memory=%s" % lim["memory"], "--pids-limit=%d" % int(lim["pids"]), "-v", "%s:%s:ro" % (snapshot, WORKDIR),
-            "-w", WORKDIR]
-    for key, value in check.get("env", {}).items():
-        argv += ["-e", "%s=%s" % (key, value)]
-    return argv + [image] + list(check["argv"])
+@dataclass(frozen=True)
+class CheckResult:
+    check_id: str
+    evidence_kind: str
+    argv: tuple[str, ...]
+    container_name: str
+    exit_code: int | None
+    duration_s: float
+    timed_out: bool
+    oom_killed: bool
+    killed: bool
+    stdout_excerpt: str
+    stderr_excerpt: str
+    stdout_sha256: str
+    stderr_sha256: str
 
 
-def container_name(run_id, check_id):
-    return "prnw-%s-%s" % (run_id, check_id)
+def _coerce_policy(policy: Policy | dict) -> Policy:
+    if isinstance(policy, Policy):
+        return policy
+    if isinstance(policy, dict):
+        try:
+            return load_policy_dict(policy)
+        except PolicyInvalid as exc:
+            raise PolicyDenied(str(exc)) from exc
+    raise PolicyDenied("policy must be a Policy or dict")
 
 
-def image_available(image: str) -> bool:
+def build_run_argv(policy, check_id, snapshot, run_id) -> list[str]:
+    """Module seam for the runner-argv boundary (spec section 5 & 7).
+
+    Takes only (policy, check_id, snapshot, run_id) — never an argv or environment.
+    Builds the isolated `docker run` argument list without starting any process.
+    """
+    pol = _coerce_policy(policy)
+
+    if not isinstance(check_id, str):
+        raise PolicyDenied("check_id must be a string")
+    cmap = pol.check_map()
+    if check_id not in cmap:
+        raise PolicyDenied("check_id not in operator policy: %r" % (check_id,))
+    check = cmap[check_id]
+
+    if not isinstance(run_id, str) or not _RUN_ID_RE.match(run_id):
+        raise PolicyDenied("invalid run_id: %r" % (run_id,))
+
+    snap_str = str(snapshot) if isinstance(snapshot, (str, Path)) else ""
+    if not snap_str or ":" in snap_str or "\x00" in snap_str or "\n" in snap_str:
+        raise PolicyDenied("invalid snapshot path: %r" % (snapshot,))
+
+    lim = pol.limits
+    argv: list[str] = [
+        "docker",
+        "run",
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--user",
+        "65534:65534",
+        "--memory",
+        lim.memory,
+        "--cpus",
+        str(lim.cpus),
+        "--pids-limit",
+        str(lim.pids),
+        "--tmpfs",
+        f"/tmp:rw,noexec,nosuid,size={lim.tmpfs_size}",
+        "--volume",
+        f"{snap_str}:/work:ro",
+        "--workdir",
+        "/work",
+        "--label",
+        f"prnw.run_id={run_id}",
+    ]
+    for k, v in check.env:
+        argv.extend(["-e", f"{k}={v}"])
+    argv.append(pol.image)
+    argv.extend(check.argv)
+    return argv
+
+
+def runtime_has_image(image_ref: str) -> bool:
+    """Return True iff the local Docker runtime is reachable and holds `image_ref` without pulling."""
     try:
-        p = subprocess.run(["docker", "image", "inspect", image], capture_output=True, timeout=30)
+        proc = subprocess.run(
+            ["docker", "image", "inspect", image_ref],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        return proc.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return p.returncode == 0
 
 
-def _quiet(*args, timeout=30):
+def _inspect_oom_killed(container_name: str) -> bool:
     try:
-        return subprocess.run(list(args), capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(
+            ["docker", "inspect", "--format", "{{.State.OOMKilled}}", container_name],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
     except (OSError, subprocess.TimeoutExpired):
-        return None
+        return False
 
 
-def remove_container(name: str):
-    _quiet("docker", "rm", "-f", name)
-
-
-def remove_by_label(run_id: str):
-    p = _quiet("docker", "ps", "-aq", "--filter", "label=prnw.run_id=%s" % run_id)
-    ids = p.stdout.split() if p and p.returncode == 0 else []
-    if ids:
-        _quiet("docker", "rm", "-f", *ids)
-
-
-def _read(stream, sink, cap):
+def force_remove_container(container_name: str) -> None:
     try:
-        while True:
-            chunk = stream.read(4096)
-            if not chunk:
-                return
-            room = cap - len(sink)
-            if room > 0:
-                sink.extend(chunk[:room])
-    except (OSError, ValueError):
-        return
+        subprocess.run(
+            ["docker", "rm", "-f", container_name],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
-def run_check(argv, name, timeout_s, cap_bytes, cancel):
-    """Run one container to completion, a timeout or a cancel. Returns a dict. Raises Cancelled after cleaning up."""
+def kill_run_containers(run_id: str) -> list[str]:
+    """Force-remove all containers carrying label prnw.run_id=<run_id>."""
+    try:
+        proc = subprocess.run(
+            ["docker", "ps", "-aq", "--filter", f"label=prnw.run_id={run_id}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    ids = [x.strip() for x in proc.stdout.splitlines() if x.strip()]
+    if ids:
+        subprocess.run(["docker", "rm", "-f", *ids], capture_output=True, text=True, timeout=15, check=False)
+    return ids
+
+
+def run_check_in_sandbox(
+    policy: Policy,
+    check_id: str,
+    *,
+    snapshot_dir: str | Path,
+    run_id: str,
+    cancel_event: threading.Event | None = None,
+) -> CheckResult:
+    """Execute one policy-allowlisted check inside a disposable isolated container."""
+    check = policy.get_check(check_id)
+    snap_resolved = str(Path(snapshot_dir).resolve())
+    base_argv = build_run_argv(policy, check_id, snap_resolved, run_id)
+
+    cname = f"prnw-{run_id[:16]}-{check.id}-{uuid.uuid4().hex[:8]}".replace("_", "-")
+    docker_argv = base_argv[:2] + ["--name", cname] + base_argv[2:]
+
     t0 = time.monotonic()
-    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    out, err = bytearray(), bytearray()
-    readers = [threading.Thread(target=_read, args=(proc.stdout, out, cap_bytes), daemon=True),
-               threading.Thread(target=_read, args=(proc.stderr, err, cap_bytes), daemon=True)]
-    for t in readers:
-        t.start()
     timed_out = False
+    killed = False
+    oom_killed = False
+    raw_out = b""
+    raw_err = b""
+    exit_code: int | None = None
+
+    try:
+        proc = subprocess.Popen(
+            docker_argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        raise SandboxUnavailable("cannot invoke docker: %s" % exc) from exc
+
     try:
         while proc.poll() is None:
-            if cancel.is_set():
-                remove_container(name)
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                raise Cancelled()
-            if time.monotonic() - t0 > timeout_s:
+            if cancel_event is not None and cancel_event.is_set():
+                killed = True
+                force_remove_container(cname)
+                break
+            if (time.monotonic() - t0) >= check.timeout_s:
                 timed_out = True
-                remove_container(name)
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+                force_remove_container(cname)
                 break
             time.sleep(0.05)
-        for t in readers:
-            t.join(5)
-        if cancel.is_set():
-            raise Cancelled()
-        oom = False
-        if not timed_out:
-            p = _quiet("docker", "inspect", "-f", "{{.State.OOMKilled}}", name)
-            oom = bool(p and p.returncode == 0 and p.stdout.strip() == "true")
-        code = proc.returncode if not timed_out else 124
-        return {"exit_code": code, "timed_out": timed_out, "oom_killed": oom, "stdout": bytes(out), "stderr": bytes(err),
-                "duration_s": round(time.monotonic() - t0, 3)}
+
+        if killed or timed_out:
+            try:
+                raw_out, raw_err = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raw_out, raw_err = proc.communicate()
+        else:
+            raw_out, raw_err = proc.communicate()
+            exit_code = proc.returncode
+            err_lower = raw_err.decode("utf-8", errors="replace").lower()
+            if exit_code != 0 and (
+                "cannot connect to the docker daemon" in err_lower
+                or "is the docker daemon running" in err_lower
+                or "error during connect" in err_lower
+                or "no such image" in err_lower
+            ):
+                raise SandboxUnavailable(raw_err.decode("utf-8", errors="replace").strip())
+            oom_killed = _inspect_oom_killed(cname) or (exit_code == 137 and not killed and not timed_out)
     finally:
-        remove_container(name)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        force_remove_container(cname)
+
+    duration_s = round(time.monotonic() - t0, 3)
+    cap = policy.limits.stdout_cap_bytes
+    stdout_sha = sha256_hex(raw_out)
+    stderr_sha = sha256_hex(raw_err)
+    out_text = redact_text(raw_out[:cap].decode("utf-8", errors="replace"))
+    err_text = redact_text(raw_err[:cap].decode("utf-8", errors="replace"))
+
+    return CheckResult(
+        check_id=check.id,
+        evidence_kind=check.kind,
+        argv=check.argv,
+        container_name=cname,
+        exit_code=None if (killed or timed_out) else exit_code,
+        duration_s=duration_s,
+        timed_out=timed_out,
+        oom_killed=oom_killed,
+        killed=killed,
+        stdout_excerpt=out_text[:EXCERPT_LIMIT],
+        stderr_excerpt=err_text[:EXCERPT_LIMIT],
+        stdout_sha256=stdout_sha,
+        stderr_sha256=stderr_sha,
+    )

@@ -1,4 +1,4 @@
-"""Offline trace verifier (spec section 5, requirement R11).
+"""Offline trace verifier (spec section 5, requirements R05, R11).
 
 Reads a trace file and reports the first failure it finds, with a reason code and the sequence number.
 It does not trust the writer: it recomputes every hash from the canonical form.
@@ -68,7 +68,7 @@ def verify_text(text: str) -> Verdict:
     outcome_seen = ""
     cites_total = 0
     last_seq = 0
-    applicable = None
+    applicable_ids: list[str] = []
 
     for idx, raw in enumerate(lines):
         try:
@@ -110,8 +110,9 @@ def verify_text(text: str) -> Verdict:
 
         kind = obj["kind"]
         payload = obj.get("payload") or {}
-        if new_state == "SCOPING" and applicable is None and "applicable_check_ids" in payload:
-            applicable = list(payload["applicable_check_ids"] or [])
+        if kind == "state" and state == "SCOPING" and isinstance(payload.get("applicable_check_ids"), list):
+            applicable_ids = [x for x in payload["applicable_check_ids"] if isinstance(x, str)]
+
         if kind == "outcome":
             cites = payload.get("cites") or []
             for c in cites:
@@ -119,16 +120,17 @@ def verify_text(text: str) -> Verdict:
                     return Verdict(False, "DANGLING_CITATION", idx, "cite %r does not resolve to an earlier event" % c)
             cites_total += len(cites)
             results = [ids[c] for c in cites if ids[c].get("kind") == "tool_result"]
+            if any((r.get("payload") or {}).get("evidence_kind") == "supplied_evidence" for r in results):
+                return Verdict(False, "UNSUPPORTED_OUTCOME", idx, "outcome cites supplied_evidence which is not verification")
+
             outcome = payload.get("outcome")
-            if outcome in ("CHECKS-PASSED", "CHECKS-FAILED") and any((r.get("payload") or {}).get("evidence_kind") == "supplied_evidence" for r in results):
-                return Verdict(False, "UNSUPPORTED_OUTCOME", idx, "an outcome must not cite supplied evidence")
             if outcome == "CHECKS-PASSED":
-                if applicable is not None:
-                    covered = {(r.get("payload") or {}).get("check_id") for r in results if _clean_pass(r.get("payload") or {})}
-                    if any(a not in covered for a in applicable):
-                        return Verdict(False, "UNSUPPORTED_OUTCOME", idx, "CHECKS-PASSED lacks a passing result for an applicable check")
                 if not results or not all(_clean_pass(r.get("payload") or {}) for r in results):
                     return Verdict(False, "UNSUPPORTED_OUTCOME", idx, "CHECKS-PASSED needs cited results that all exited 0 without timeout or OOM")
+                passed_ids = {(r.get("payload") or {}).get("check_id") for r in results}
+                missing_app = [a for a in applicable_ids if a not in passed_ids]
+                if missing_app:
+                    return Verdict(False, "UNSUPPORTED_OUTCOME", idx, "CHECKS-PASSED lacks cited passing result for applicable check(s): %s" % ", ".join(missing_app))
             elif outcome == "CHECKS-FAILED":
                 if not any(_failing(r.get("payload") or {}) for r in results):
                     return Verdict(False, "UNSUPPORTED_OUTCOME", idx, "CHECKS-FAILED needs a cited failing result")

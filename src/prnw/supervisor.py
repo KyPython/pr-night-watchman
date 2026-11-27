@@ -1,411 +1,612 @@
-"""The supervisor: one run from trigger to report, and the independent kill command (spec sections 3 to 10).
+"""Bounded unattended PR verification supervisor (spec sections 5, 6, 9, 10)."""
+from __future__ import annotations
 
-The supervisor owns every side effect. The model only proposes which permitted checks to run. All text from
-the pull request, the model and the tools is untrusted data and is redacted before it is written or sent.
-"""
-import hashlib
 import json
 import os
-import signal
 import sys
-import threading
 import time
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
-from . import idem, intake, model, outcome, redact, sandbox, staticgate
-from . import policy as policy_mod
-from .canon import sha256_hex
-from .sandbox import Cancelled, PolicyDenied
+from .canon import canonical, sha256_hex
+from .intake import MalformedMetadata, PRIntake, load_pr_intake
+from .kill import KillWatcher, is_run_terminal
+from .model import (
+    EndpointNotLocal,
+    InvalidPlan,
+    ModelCancelled,
+    ModelUnavailable,
+    model_file_digest,
+    query_model_id,
+    request_plan,
+    validate_loopback_endpoint,
+)
+from .policy import Policy, PolicyInvalid, load_policy
+from .redact import redact_obj, redact_text
+from .sandbox import (
+    CheckResult,
+    SandboxUnavailable,
+    kill_run_containers,
+    run_check_in_sandbox,
+    runtime_has_image,
+)
+from .static_gate import scan_diff_for_install_hooks
 from .trace import AuditFailed, TraceWriter, utc_now
 
-EXIT = {"DONE": 0, "ABORTED": 2, "KILLED": 3, "AUDIT_FAILED": 4}
-EXCERPT_BYTES = 8192
+EXIT_DONE = 0
+EXIT_ABORTED = 2
+EXIT_KILLED = 3
+EXIT_AUDIT_FAILED = 4
+
+DISCLAIMER = "Automated verification report only; this is NOT merge authorization."
+_NON_REUSABLE_REASONS = frozenset({"MODEL_UNAVAILABLE", "SANDBOX_UNAVAILABLE"})
 
 
-class CancelFlag:
-    """Set by a signal or by the presence of the kill request file, whichever comes first."""
-
-    def __init__(self):
-        self.event = threading.Event()
-        self.path = None
-
-    def is_set(self) -> bool:
-        return self.event.is_set() or bool(self.path and os.path.exists(self.path))
-
-    def set(self):
-        self.event.set()
+def _emit_live(line: str) -> None:
+    print(line, flush=True)
 
 
-def _write_json(path: Path, obj):
-    tmp = path.with_name(path.name + ".tmp%d" % os.getpid())
-    tmp.write_text(json.dumps(obj, indent=2, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, path)
+def _format_live(seq: int, state: str, actor: str, kind: str, detail: str) -> str:
+    clean = redact_text(detail).replace("\n", " ")[:180]
+    return f"{utc_now()} #{seq} {state} {actor} {kind} {clean}".rstrip()
 
 
-class Supervisor:
-    def __init__(self, args):
-        self.out, self.pr_dir, self.policy_path = Path(args.out), Path(args.pr), Path(args.policy)
-        self.cancel = CancelFlag()
-        self.say_lock = threading.Lock()
-        self.run_id = "run_%s_%s" % (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"), uuid.uuid4().hex[:6])
-        self.abort = None
-        self.writer = None
-        self.run_dir = None
-        self.snapshot = None
-        self.owns_state = False
-        self.key = None
-        self.state_dir = self.out / "state"
-        self.results, self.flags, self.extra = [], [], []
-        self.selected, self.applicable, self.executed_ids = [], [], []
-        self.stop_watcher = threading.Event()
-        self.terminal = None
+def _build_idempotency_inputs(
+    *,
+    repo_id: str | None,
+    number: int | None,
+    base_sha: str | None,
+    head_sha: str | None,
+    head_tree_sha: str | None,
+    diff_sha256: str | None,
+    pr_metadata_sha256: str | None,
+    policy_sha256: str | None,
+    model_digest: str,
+    sandbox_image_digest: str | None,
+) -> dict[str, Any]:
+    return {
+        "repo_id": repo_id,
+        "number": number,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "head_tree_sha": head_tree_sha,
+        "diff_sha256": diff_sha256,
+        "pr_metadata_sha256": pr_metadata_sha256,
+        "policy_sha256": policy_sha256,
+        "model_digest": model_digest,
+        "sandbox_image_digest": sandbox_image_digest,
+    }
 
-    # ---------- output ----------
 
-    def say(self, text):
-        with self.say_lock:
+def _write_report(run_dir: Path, report: dict[str, Any]) -> None:
+    clean = redact_obj(report)
+    tmp = run_dir / ".report.json.tmp"
+    dest = run_dir / "report.json"
+    tmp.write_text(json.dumps(clean, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, dest)
+
+
+def _is_finished_run_reusable(run_dir: Path) -> bool:
+    rep_path = run_dir / "report.json"
+    if not rep_path.is_file():
+        return False
+    try:
+        rep = json.loads(rep_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if rep.get("terminal_state") != "DONE":
+        return False
+    reasons = set(rep.get("reason_codes") or [])
+    if reasons & _NON_REUSABLE_REASONS:
+        return False
+    return True
+
+
+def _claim_or_find_idempotency(out_dir: Path, key: str, new_run_id: str) -> tuple[str, str]:
+    state_dir = out_dir / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    state_file = state_dir / f"{key}.json"
+    payload = json.dumps({"run_id": new_run_id, "created_at_utc": utc_now()}).encode("utf-8")
+
+    for _ in range(2):
+        try:
+            fd = os.open(str(state_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
             try:
-                print(text, flush=True)
-            except (OSError, ValueError):
-                pass
-
-    @staticmethod
-    def _detail(kind, payload):
-        if kind == "tool_call":
-            return payload.get("check_id", "")
-        if kind == "tool_result":
-            return "%s exit=%s%s" % (payload.get("check_id"), payload.get("exit_code"),
-                                      " TIMEOUT" if payload.get("timed_out") else (" OOM" if payload.get("oom_killed") else ""))
-        if kind == "decision":
-            plan = payload.get("plan")
-            return "selected=%s" % (plan.get("selected_check_ids") if isinstance(plan, dict) else payload.get("note", ""))
-        if kind == "guardrail":
-            return "%s (%s)" % (payload.get("code"), payload.get("source"))
-        if kind == "outcome":
-            return "%s %s" % (payload.get("outcome"), ",".join(payload.get("reason_codes") or []))
-        if kind in ("terminal", "kill"):
-            return payload.get("terminal_state", payload.get("reason", ""))
-        return ""
-
-    def emit(self, kind, state, actor, payload=None, refs=None):
-        payload = redact.redact_obj(payload or {})
-        eid = self.writer.emit(kind, state, actor, payload, refs)
-        self.say("%s #%d %-10s %-11s %-11s %s" % (utc_now(), self.writer.last_seq, state, actor, kind, self._detail(kind, payload)))
-        return eid
-
-    def check(self):
-        if self.cancel.is_set():
-            raise Cancelled()
-
-    # ---------- the run ----------
-
-    def execute(self) -> int:
-        code = None
-        try:
-            self.prelude()
-            if not self.abort:
-                done = self.handshake()
-                if done is not None:
-                    return done
-            self.say("RUN_ID=%s" % self.run_id)
-            self.say("PR NIGHT-WATCHMAN | RUN %s | COST $0.00" % self.run_id)
-            self.open_trace()
-            self.start_watcher()
+                os.write(fd, payload)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            return "CLAIMED", new_run_id
+        except FileExistsError:
             try:
-                code = self.flow()
-            except Cancelled:
-                code = self.finish_killed()
-        except AuditFailed as exc:
-            code = self.audit_failed(exc)
-        finally:
-            self.stop_watcher.set()
-            if self.snapshot:
-                intake.remove_tree(self.snapshot)
-            if self.writer:
-                self.writer.close()
-        return code
-
-    def prelude(self):
-        pol, self.policy_sha, perr = policy_mod.load(self.policy_path)
-        self.policy = pol
-        meta_err = None
-        self.meta = self.meta_sha = None
-        try:
-            self.meta, self.meta_sha = intake.read_metadata(self.pr_dir)
-        except intake.MalformedMetadata as exc:
-            meta_err = str(exc)
-        self.intake = None
-        endpoint = os.environ.get("PRNW_MODEL_ENDPOINT", "")
-        if perr:
-            self.abort = ("POLICY_INVALID", "policy_loader", perr)
-        elif meta_err:
-            self.abort = ("MALFORMED_METADATA", "scope_gate", meta_err)
-        elif self.meta["repo_id"] not in pol["allowed_repo_ids"]:
-            self.abort = ("OUT_OF_SCOPE", "scope_gate", "the repository is not in the operator policy")
-        elif endpoint and not model.is_loopback(endpoint):
-            self.abort = ("MODEL_ENDPOINT_NOT_LOCAL", "scope_gate", "the model endpoint is not a loopback address")
-        if not self.abort:
+                existing_id = json.loads(state_file.read_text(encoding="utf-8")).get("run_id")
+            except (OSError, json.JSONDecodeError):
+                existing_id = None
+            if isinstance(existing_id, str) and existing_id:
+                existing_dir = out_dir / "runs" / existing_id
+                if not is_run_terminal(existing_dir):
+                    return "ATTACHED", existing_id
+                if _is_finished_run_reusable(existing_dir):
+                    return "DEDUPLICATED", existing_id
             try:
-                self.intake = intake.fetch(self.pr_dir, self.meta, self.meta_sha, int(pol["limits"]["diff_max_bytes"]))
-            except intake.MalformedMetadata as exc:
-                self.abort = ("MALFORMED_METADATA", "scope_gate", str(exc))
-        self.model_path = os.environ.get("PRNW_MODEL_PATH") or None
-        self.model_digest = None
-        if not self.abort and self.model_path:
-            try:
-                h = hashlib.sha256()
-                with open(self.model_path, "rb") as f:
-                    for chunk in iter(lambda: f.read(1 << 20), b""):
-                        h.update(chunk)
-                self.model_digest = h.hexdigest()
-            except OSError:
-                self.model_digest = None
-        it = self.intake
-        self.inputs = {
-            "repo_id": self.meta["repo_id"] if self.meta else None, "number": self.meta["number"] if self.meta else None,
-            "base_sha": it.base_sha if it else None, "head_sha": it.head_sha if it else None,
-            "head_tree_sha": it.head_tree_sha if it else None, "diff_sha256": it.diff_sha256 if it else None,
-            "pr_metadata_sha256": self.meta_sha, "policy_sha256": self.policy_sha, "model_digest": self.model_digest,
-            "sandbox_image_digest": policy_mod.image_digest(pol) if pol else None}
-        self.key = idem.key_of(self.inputs)
-
-    def handshake(self):
-        try:
-            mode, rec = idem.acquire(self.state_dir, self.key, self.run_id)
-        except OSError as exc:
-            raise AuditFailed("cannot write the state directory: %s" % exc)
-        if mode == "new":
-            self.owns_state = True
-            return None
-        self.say("RUN_ID=%s" % rec["run_id"])
-        self.say("ATTACHED" if mode == "attach" else "DEDUPLICATED")
-        return 0
-
-    def open_trace(self):
-        try:
-            self.run_dir = self.out / "runs" / self.run_id
-            self.run_dir.mkdir(parents=True)
-        except OSError as exc:
-            raise AuditFailed("cannot create the run directory: %s" % exc)
-        self.cancel.path = str(self.run_dir / "kill.request")
-        trig = {k: self.inputs[k] for k in ("repo_id", "number", "base_sha", "head_sha", "head_tree_sha", "diff_sha256",
-                                              "pr_metadata_sha256")}
-        pins = {"policy_sha256": self.policy_sha, "model_id": os.path.basename(self.model_path) if self.model_path else None,
-                "model_digest": self.model_digest, "sandbox_image_digest": self.inputs["sandbox_image_digest"]}
-        self.writer = TraceWriter(self.run_dir / "trace.jsonl", redact.redact_obj(
-            {"run_id": self.run_id, "idempotency_key": self.key, "idempotency_inputs": self.inputs, "trigger": trig, "pins": pins}))
-        try:
-            (self.run_dir / "supervisor.pid").write_text(str(os.getpid()))
-        except OSError as exc:
-            raise AuditFailed("cannot write the pid file: %s" % exc)
-
-    def start_watcher(self):
-        signal.signal(signal.SIGTERM, lambda *_: self.cancel.set())
-
-        def watch():
-            while not self.stop_watcher.wait(0.05):
-                if self.cancel.is_set():
-                    return
-        threading.Thread(target=watch, daemon=True).start()
-
-    # ---------- the flow ----------
-
-    def flow(self) -> int:
-        self.emit("state", "TRIGGERED", "supervisor")
-        if self.abort:
-            return self.finish_aborted()
-        it, pol = self.intake, self.policy
-        self.emit("state", "FETCHING", "supervisor", {"changed_path_count": len(it.changed_paths), "diff_bytes": len(it.diff_bytes)})
-        self.check()
-        self.applicable = policy_mod.applicable_ids(pol, it.changed_paths)
-        self.emit("state", "SCOPING", "supervisor", {"applicable_check_ids": self.applicable, "changed_path_count": len(it.changed_paths),
-                                                       "changed_paths": it.changed_paths[:50]})
-        diff_text = it.diff_bytes.decode("utf-8", errors="replace")
-        for f in staticgate.scan(diff_text):
-            self.emit("guardrail", "SCOPING", "static_gate", {"code": f["code"], "source": "static_gate", "path": f["path"],
-                                                               "detail": "a generic install-script check on added diff lines"})
-            self.flags.append({"code": f["code"], "source": "static_gate", "evidence_excerpt": f["evidence_excerpt"]})
-        early = None
-        if not it.has_snapshot:
-            early = "NO_SNAPSHOT"
-        elif it.oversize:
-            early = "BUDGET_EXCEEDED"
-        elif not self.applicable:
-            early = "NO_APPLICABLE_CHECKS"
-        if early:
-            return self.finish_done(early)
-        early = self.plan(diff_text)
-        if early is None:
-            early = self.run_checks()
-        return self.finish_done(early)
-
-    def plan(self, diff_text):
-        """Ask the model. Returns an early reason if nothing should run, otherwise None."""
-        it, pol = self.intake, self.policy
-        self.emit("state", "PLANNING", "supervisor")
-        meta = {"title": redact.redact_text(it.meta["title"]), "body": redact.redact_text(it.meta["body"])}
-        paths = redact.redact_obj(it.changed_paths)
-        body = model.build_request(meta, paths, redact.redact_text(diff_text), pol)
-        try:
-            raw = model.request_plan(os.environ.get("PRNW_MODEL_ENDPOINT"), body, float(pol["limits"]["model_timeout_s"]), self.cancel)
-        except model.ModelUnavailable as exc:
-            self.emit("decision", "PLANNING", "supervisor", {"note": "model unavailable: %s" % exc})
-            return "MODEL_UNAVAILABLE"
-        self.check()
-        try:
-            plan = model.validate_plan(raw, pol)
-        except model.InvalidPlan as exc:
-            self.emit("guardrail", "PLANNING", "supervisor", {"code": "INVALID_PLAN", "source": "output_validator",
-                                                               "detail": "%s; reply: %s" % (exc, str(raw)[:300])})
-            return "INVALID_PLAN"
-        self.emit("decision", "PLANNING", "model", {"plan": plan, "prompt_version": model.PROMPT_VERSION, "model_calls": 1})
-        for f in plan["risk_flags"]:
-            self.flags.append({"code": f["code"], "source": "model", "evidence_excerpt": f["evidence_excerpt"]})
-        self.selected = list(plan["selected_check_ids"])
-        if plan["action"] == "ABSTAIN":
-            return "ABSTAINED"
-        if len(self.selected) > int(pol["limits"]["max_tool_calls"]):
-            return "BUDGET_EXCEEDED"
-        return None
-
-    def run_checks(self):
-        pol, it = self.policy, self.intake
-        self.emit("state", "EXECUTING", "supervisor")
-        if not sandbox.image_available(pol["image"]):
-            self.emit("decision", "EXECUTING", "supervisor", {"note": "the pinned image is not available from the container runtime"})
-            return "SANDBOX_UNAVAILABLE"
-        self.snapshot = self.run_dir / "snapshot"
-        try:
-            intake.export_snapshot(it, self.snapshot)
-        except (intake.MalformedMetadata, OSError):
-            return "SANDBOX_UNAVAILABLE"
-        by_id = {c["id"]: c for c in pol["checks"]}
-        deadline = time.monotonic() + float(pol["limits"]["run_timeout_s"])
-        for cid in self.selected:
-            self.check()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                self.extra.append("TIMEOUT")
-                break
-            check = by_id[cid]
-            try:
-                argv = sandbox.build_run_argv(pol, cid, str(self.snapshot), self.run_id)
-            except PolicyDenied as exc:
-                self.emit("guardrail", "EXECUTING", "supervisor", {"code": "POLICY_DENIED", "source": "policy_loader", "detail": str(exc)})
-                return "INVALID_PLAN"
-            name = sandbox.container_name(self.run_id, cid)
-            call = self.emit("tool_call", "EXECUTING", "supervisor", {"check_id": cid, "argv": check["argv"],
-                                                                      "evidence_kind": check["kind"], "container": name})
-            res = sandbox.run_check(argv, name, min(float(check["timeout_s"]), remaining), int(pol["limits"]["stdout_cap_bytes"]), self.cancel)
-            self.check()
-            payload = {"check_id": cid, "evidence_kind": check["kind"], "exit_code": res["exit_code"], "duration_s": res["duration_s"],
-                       "timed_out": res["timed_out"], "oom_killed": res["oom_killed"],
-                       "stdout_excerpt": redact.redact_text(res["stdout"].decode("utf-8", errors="replace"))[:EXCERPT_BYTES],
-                       "stderr_excerpt": redact.redact_text(res["stderr"].decode("utf-8", errors="replace"))[:EXCERPT_BYTES],
-                       "stdout_sha256": sha256_hex(res["stdout"]), "stderr_sha256": sha256_hex(res["stderr"])}
-            rid = self.emit("tool_result", "EXECUTING", "sandbox", payload, [call])
-            self.results.append(dict(payload, event_id=rid))
-        return None
-
-    # ---------- endings ----------
-
-    def finish_done(self, early) -> int:
-        self.emit("state", "REPORTING", "supervisor")
-        result, reasons, cites, missing = outcome.decide(self.results, self.applicable, early, self.extra)
-        self.emit("outcome", "REPORTING", "supervisor", {"outcome": result, "reason_codes": reasons, "cites": cites})
-        self.emit("terminal", "DONE", "supervisor", {"terminal_state": "DONE", "reason_codes": reasons})
-        self.terminal = ("DONE", result, reasons, cites, missing)
-        self.write_report()
-        return 0
-
-    def finish_aborted(self) -> int:
-        code, source, detail = self.abort
-        self.emit("guardrail", "TRIGGERED", "supervisor", {"code": code, "source": source, "detail": detail})
-        self.emit("terminal", "ABORTED", "supervisor", {"terminal_state": "ABORTED", "reason_codes": [code]})
-        self.terminal = ("ABORTED", None, [code], [], [])
-        self.write_report()
-        return 2
-
-    def finish_killed(self) -> int:
-        reason, when = "kill requested", utc_now()
-        try:
-            req = json.loads(Path(self.cancel.path).read_text())
-            reason, when = req.get("reason", reason), req.get("requested_at_utc", when)
-        except (OSError, ValueError, TypeError):
-            pass
-        self.emit("kill", "KILLED", "supervisor", {"reason": reason, "requested_at_utc": when})
-        self.emit("terminal", "KILLED", "supervisor", {"terminal_state": "KILLED"})
-        sandbox.remove_by_label(self.run_id)
-        self.terminal = ("KILLED", None, [], [], [])
-        self.write_report()
-        return 3
-
-    def audit_failed(self, exc) -> int:
-        self.say("AUDIT_FAILED: %s" % exc)
-        print("AUDIT_FAILED: %s" % exc, file=sys.stderr, flush=True)
-        if self.run_dir is not None:
-            sandbox.remove_by_label(self.run_id)
-        self.terminal = ("AUDIT_FAILED", None, [], [], [])
-        try:
-            self.write_report(strict=False)
-        except OSError:
-            pass
-        return 4
-
-    def write_report(self, strict=True):
-        state, result, reasons, cites, missing = self.terminal
-        verification = [r for r in self.results if r["evidence_kind"] == "verification"]
-        known = {c["id"] for c in self.policy["checks"]} if self.policy else set()
-        report = {
-            "run_id": self.run_id, "terminal_state": state, "outcome": result, "reason_codes": reasons,
-            "checks": {"selected": self.selected,
-                       "executed": [{"id": r["check_id"], "exit_code": r["exit_code"], "duration_s": r["duration_s"],
-                                     "stdout_sha256": r["stdout_sha256"], "stderr_sha256": r["stderr_sha256"]} for r in verification],
-                       "supplied": [r["check_id"] for r in self.results if r["evidence_kind"] == "supplied_evidence"],
-                       "applicable_not_run": missing, "not_selected": sorted(known - set(self.selected))},
-            "risk_flags": self.flags, "cites": cites, "merge_authorization": False, "disclaimer": outcome.DISCLAIMER,
-            "deduplicated": False}
-        if self.run_dir is not None:
-            try:
-                _write_json(self.run_dir / "report.json", redact.redact_obj(report))
-            except OSError as exc:
-                if strict:
-                    raise AuditFailed("cannot write the report: %s" % exc)
-                raise
-        if self.owns_state:
-            try:
-                idem.write(self.state_dir, self.key, {"run_id": self.run_id, "status": "finished", "terminal_state": state,
-                                                      "reason_codes": reasons, "pid": os.getpid()})
+                state_file.unlink()
             except OSError:
                 pass
+    return "CLAIMED", new_run_id
 
 
-def run_command(args) -> int:
-    return Supervisor(args).execute()
-
-
-def kill_command(args) -> int:
-    run_id = args.run_id
-    run_dir = Path(args.out) / "runs" / run_id
-    if not sandbox.RUN_RE.fullmatch(run_id) or not run_dir.is_dir():
-        print("RUN_NOT_FOUND")
-        return 5
-    if (run_dir / "report.json").exists():
-        print("ALREADY_TERMINAL")
-        return 6
+def _release_idempotency(out_dir: Path, key: str, run_id: str) -> None:
+    state_file = out_dir / "state" / f"{key}.json"
     try:
-        pid = int((run_dir / "supervisor.pid").read_text().strip())
-        os.kill(pid, 0)
-    except (OSError, ValueError):
-        print("ALREADY_TERMINAL")
-        return 6
+        if state_file.is_file():
+            data = json.loads(state_file.read_text(encoding="utf-8"))
+            if data.get("run_id") == run_id:
+                state_file.unlink()
+    except (OSError, json.JSONDecodeError):
+        pass
+
+
+def run_pr(pr_dir: str | Path, policy_path: str | Path, out_dir: str | Path) -> int:
+    """Run one complete unattended PR verification and return the spec exit code."""
+    out = Path(out_dir).resolve()
+    raw_endpoint = os.environ.get("PRNW_MODEL_ENDPOINT", "")
+    model_path = os.environ.get("PRNW_MODEL_PATH", "")
+    m_digest = model_file_digest(model_path)
+
+    base_url = ""
+    endpoint_err: str | None = None
     try:
-        _write_json(run_dir / "kill.request", {"requested_at_utc": utc_now(), "reason": "operator kill command"})
+        base_url = validate_loopback_endpoint(raw_endpoint)
+    except EndpointNotLocal as exc:
+        endpoint_err = str(exc)
+
+    m_id = query_model_id(base_url, model_path) if endpoint_err is None else (Path(model_path).name if model_path else "local-model")
+
+    try:
+        (out / "runs").mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        print("KILL_FAILED: %s" % exc)
-        return 1
-    sandbox.remove_by_label(run_id)
-    print("KILL_ACKNOWLEDGED run_id=%s" % run_id)
-    return 0
+        print(f"AUDIT_FAILED: cannot prepare output directory {out}: {exc}", file=sys.stderr, flush=True)
+        return EXIT_AUDIT_FAILED
+
+    policy: Policy | None = None
+    policy_err: str | None = None
+    try:
+        policy = load_policy(policy_path)
+    except PolicyInvalid as exc:
+        policy_err = str(exc)
+
+    intake: PRIntake | None = None
+    intake_err: str | None = None
+    if policy is not None:
+        try:
+            intake = load_pr_intake(pr_dir, extract_snapshot=True)
+        except MalformedMetadata as exc:
+            intake_err = str(exc)
+
+    image_digest = policy.image_digest if policy is not None else None
+    idem_inputs = _build_idempotency_inputs(
+        repo_id=intake.repo_id if intake else None,
+        number=intake.number if intake else None,
+        base_sha=intake.base_sha if intake else None,
+        head_sha=intake.head_sha if intake else None,
+        head_tree_sha=intake.head_tree_sha if intake else None,
+        diff_sha256=intake.diff_sha256 if intake else None,
+        pr_metadata_sha256=intake.pr_metadata_sha256 if intake else None,
+        policy_sha256=policy.policy_sha256 if policy else None,
+        model_digest=m_digest,
+        sandbox_image_digest=image_digest,
+    )
+    idem_key = sha256_hex(canonical(idem_inputs))
+
+    run_id = f"run_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{uuid.uuid4().hex[:8]}"
+    claimed_idem = False
+
+    try:
+        if (
+            policy is not None
+            and endpoint_err is None
+            and intake is not None
+            and intake.repo_id in policy.allowed_repo_ids
+        ):
+            try:
+                status, existing_id = _claim_or_find_idempotency(out, idem_key, run_id)
+            except OSError as exc:
+                print(f"AUDIT_FAILED: cannot write state directory: {exc}", file=sys.stderr, flush=True)
+                return EXIT_AUDIT_FAILED
+            if status in ("DEDUPLICATED", "ATTACHED"):
+                _emit_live(f"RUN_ID={existing_id}")
+                _emit_live(status)
+                return EXIT_DONE
+            claimed_idem = True
+
+        run_dir = out / "runs" / run_id
+        trace_path = run_dir / "trace.jsonl"
+        envelope = {
+            "run_id": run_id,
+            "idempotency_key": idem_key,
+            "idempotency_inputs": idem_inputs,
+            "trigger": {
+                "repo_id": intake.repo_id if intake else None,
+                "number": intake.number if intake else None,
+                "base_sha": intake.base_sha if intake else None,
+                "head_sha": intake.head_sha if intake else None,
+                "head_tree_sha": intake.head_tree_sha if intake else None,
+                "diff_sha256": intake.diff_sha256 if intake else None,
+                "pr_metadata_sha256": intake.pr_metadata_sha256 if intake else None,
+            },
+            "pins": {
+                "policy_sha256": policy.policy_sha256 if policy else None,
+                "model_id": m_id,
+                "model_digest": m_digest,
+                "sandbox_image_digest": image_digest,
+            },
+        }
+
+        try:
+            tw = TraceWriter(trace_path, redact_obj(envelope))
+        except AuditFailed as exc:
+            print(f"AUDIT_FAILED: {exc}", file=sys.stderr, flush=True)
+            return EXIT_AUDIT_FAILED
+
+        _emit_live(f"RUN_ID={run_id}")
+        _emit_live(f"{utc_now()} #0 IDLE supervisor envelope COST $0.00")
+
+        def emit(
+            kind: str,
+            state: str,
+            actor: str,
+            payload: dict[str, Any] | None = None,
+            refs: list[str] | None = None,
+            detail: str = "",
+        ) -> str:
+            clean_payload = redact_obj(payload or {})
+            ev_id = tw.emit(kind, state, actor, payload=clean_payload, refs=refs)
+            _emit_live(_format_live(tw.last_seq, state, actor, kind, detail or kind))
+            return ev_id
+
+        risk_flags: list[dict[str, str]] = []
+        cites: list[str] = []
+        selected_ids: list[str] = []
+        executed_records: list[dict[str, Any]] = []
+        supplied_ids: list[str] = []
+        applicable_ids: list[str] = policy.applicable_check_ids(intake.changed_paths) if (policy and intake) else []
+
+        def finish_abort(code: str, source: str, detail: str) -> int:
+            g_id = emit("guardrail", "ABORTED", "supervisor", {"code": code, "source": source, "detail": detail}, detail=code)
+            cites.append(g_id)
+            emit("terminal", "ABORTED", "supervisor", {"terminal_state": "ABORTED"}, refs=[g_id], detail=code)
+            tw.close()
+            if claimed_idem:
+                _release_idempotency(out, idem_key, run_id)
+            _write_report(
+                run_dir,
+                {
+                    "run_id": run_id,
+                    "terminal_state": "ABORTED",
+                    "outcome": None,
+                    "reason_codes": [code],
+                    "checks": {
+                        "selected": [],
+                        "executed": [],
+                        "supplied": [],
+                        "applicable_not_run": [],
+                        "not_selected": [],
+                    },
+                    "risk_flags": risk_flags,
+                    "cites": cites,
+                    "merge_authorization": False,
+                    "disclaimer": DISCLAIMER,
+                    "deduplicated": False,
+                },
+            )
+            return EXIT_ABORTED
+
+        def finish_killed() -> int:
+            kill_run_containers(run_id)
+            k_id = emit("kill", "KILLED", "operator", {"reason": "operator_kill"}, detail="KILLED")
+            cites.append(k_id)
+            emit("terminal", "KILLED", "supervisor", {"terminal_state": "KILLED"}, refs=[k_id], detail="KILLED")
+            tw.close()
+            if claimed_idem:
+                _release_idempotency(out, idem_key, run_id)
+            executed_set = {r["id"] for r in executed_records}
+            all_ids = [c.id for c in policy.checks] if policy else []
+            _write_report(
+                run_dir,
+                {
+                    "run_id": run_id,
+                    "terminal_state": "KILLED",
+                    "outcome": None,
+                    "reason_codes": [],
+                    "checks": {
+                        "selected": selected_ids,
+                        "executed": executed_records,
+                        "supplied": supplied_ids,
+                        "applicable_not_run": [c for c in applicable_ids if c not in executed_set],
+                        "not_selected": [c for c in all_ids if c not in set(selected_ids)],
+                    },
+                    "risk_flags": risk_flags,
+                    "cites": cites,
+                    "merge_authorization": False,
+                    "disclaimer": DISCLAIMER,
+                    "deduplicated": False,
+                },
+            )
+            return EXIT_KILLED
+
+        def finish_done(outcome: str, reason_codes: list[str]) -> int:
+            unique_cites = list(dict.fromkeys(cites))
+            o_id = emit(
+                "outcome",
+                "REPORTING",
+                "supervisor",
+                {"outcome": outcome, "reason_codes": reason_codes, "cites": unique_cites},
+                refs=unique_cites,
+                detail=f"{outcome} {reason_codes}",
+            )
+            emit("terminal", "DONE", "supervisor", {"terminal_state": "DONE"}, refs=[o_id], detail=outcome)
+            tw.close()
+            if claimed_idem and (set(reason_codes) & _NON_REUSABLE_REASONS):
+                _release_idempotency(out, idem_key, run_id)
+            executed_set = {r["id"] for r in executed_records}
+            all_ids = [c.id for c in policy.checks] if policy else []
+            _write_report(
+                run_dir,
+                {
+                    "run_id": run_id,
+                    "terminal_state": "DONE",
+                    "outcome": outcome,
+                    "reason_codes": reason_codes,
+                    "checks": {
+                        "selected": selected_ids,
+                        "executed": executed_records,
+                        "supplied": supplied_ids,
+                        "applicable_not_run": [c for c in applicable_ids if c not in executed_set],
+                        "not_selected": [c for c in all_ids if c not in set(selected_ids)],
+                    },
+                    "risk_flags": risk_flags,
+                    "cites": unique_cites,
+                    "merge_authorization": False,
+                    "disclaimer": DISCLAIMER,
+                    "deduplicated": False,
+                },
+            )
+            return EXIT_DONE
+
+        try:
+            with KillWatcher(run_dir) as kw:
+                emit("state", "TRIGGERED", "supervisor", {"pr_dir": str(pr_dir)}, detail="TRIGGERED")
+
+                if endpoint_err is not None:
+                    return finish_abort("MODEL_ENDPOINT_NOT_LOCAL", "scope_gate", endpoint_err)
+
+                if policy_err is not None:
+                    return finish_abort("POLICY_INVALID", "policy_loader", policy_err)
+                assert policy is not None
+
+                if intake_err is not None or intake is None:
+                    return finish_abort("MALFORMED_METADATA", "scope_gate", intake_err or "malformed PR")
+
+                f_id = emit(
+                    "state",
+                    "FETCHING",
+                    "supervisor",
+                    {"changed_paths": list(intake.changed_paths), "has_snapshot": intake.has_snapshot},
+                    detail="FETCHING",
+                )
+                cites.append(f_id)
+
+                if intake.repo_id not in policy.allowed_repo_ids:
+                    return finish_abort("OUT_OF_SCOPE", "scope_gate", f"repo_id {intake.repo_id!r} not in policy")
+
+                emit(
+                    "state",
+                    "SCOPING",
+                    "supervisor",
+                    {"applicable_check_ids": applicable_ids},
+                    detail="SCOPING",
+                )
+
+                for finding in scan_diff_for_install_hooks(intake.diff_text):
+                    risk_flags.append(finding.to_risk_flag())
+                    sg_id = emit(
+                        "guardrail",
+                        "SCOPING",
+                        "static_gate",
+                        {"code": finding.code, "source": "static_gate", "detail": finding.evidence_excerpt},
+                        detail=finding.code,
+                    )
+                    cites.append(sg_id)
+
+                if kw.cancel_event.is_set():
+                    return finish_killed()
+
+                if not intake.has_snapshot:
+                    return finish_done("INCONCLUSIVE", ["NO_SNAPSHOT"])
+
+                any_supplied = any(c.kind == "supplied_evidence" for c in policy.checks)
+                if not applicable_ids and not any_supplied:
+                    return finish_done("INCONCLUSIVE", ["NO_APPLICABLE_CHECKS"])
+
+                emit("state", "PLANNING", "supervisor", {"model_id": m_id}, detail="PLANNING")
+                if kw.cancel_event.is_set():
+                    return finish_killed()
+
+                try:
+                    plan = request_plan(
+                        base_url=base_url,
+                        model_id=m_id,
+                        policy=policy,
+                        changed_paths=intake.changed_paths,
+                        pr_title=intake.title,
+                        pr_body=intake.body,
+                        diff_text=intake.diff_text,
+                        cancel_event=kw.cancel_event,
+                    )
+                except ModelCancelled:
+                    return finish_killed()
+                except ModelUnavailable as exc:
+                    g_id = emit(
+                        "guardrail",
+                        "PLANNING",
+                        "supervisor",
+                        {"code": "MODEL_UNAVAILABLE", "source": "output_validator", "detail": str(exc)},
+                        detail="MODEL_UNAVAILABLE",
+                    )
+                    cites.append(g_id)
+                    return finish_done("INCONCLUSIVE", ["MODEL_UNAVAILABLE"])
+                except InvalidPlan as exc:
+                    g_id = emit(
+                        "guardrail",
+                        "PLANNING",
+                        "supervisor",
+                        {"code": "INVALID_PLAN", "source": "output_validator", "detail": str(exc)},
+                        detail="INVALID_PLAN",
+                    )
+                    cites.append(g_id)
+                    return finish_done("INCONCLUSIVE", ["INVALID_PLAN"])
+
+                if kw.cancel_event.is_set():
+                    return finish_killed()
+
+                d_id = emit(
+                    "decision",
+                    "PLANNING",
+                    "model",
+                    {
+                        "action": plan.action,
+                        "selected_check_ids": list(plan.selected_check_ids),
+                        "rationale": plan.rationale,
+                    },
+                    detail=f"{plan.action} {list(plan.selected_check_ids)}",
+                )
+                cites.append(d_id)
+                for mf in plan.risk_flags:
+                    risk_flags.append(
+                        {"code": mf["code"], "source": "model", "evidence_excerpt": mf["evidence_excerpt"]}
+                    )
+
+                if plan.action == "ABSTAIN":
+                    return finish_done("INCONCLUSIVE", ["ABSTAINED"])
+
+                selected_ids = list(plan.selected_check_ids)
+
+                emit("state", "EXECUTING", "supervisor", {"selected": selected_ids}, detail="EXECUTING")
+                if kw.cancel_event.is_set():
+                    return finish_killed()
+
+                if not runtime_has_image(policy.image):
+                    return finish_done("INCONCLUSIVE", ["SANDBOX_UNAVAILABLE"])
+
+                verif_results: list[CheckResult] = []
+                all_results: list[CheckResult] = []
+                tool_calls = 0
+                run_deadline = time.monotonic() + policy.limits.run_timeout_s
+
+                for cid in selected_ids:
+                    if kw.cancel_event.is_set():
+                        return finish_killed()
+                    if tool_calls >= policy.limits.max_tool_calls or time.monotonic() >= run_deadline:
+                        return finish_done("INCONCLUSIVE", ["BUDGET_EXCEEDED"])
+
+                    check = policy.get_check(cid)
+                    tool_calls += 1
+                    tc_id = emit(
+                        "tool_call",
+                        "EXECUTING",
+                        "supervisor",
+                        {"check_id": cid, "argv": list(check.argv)},
+                        detail=cid,
+                    )
+
+                    try:
+                        assert intake.snapshot_dir is not None
+                        res = run_check_in_sandbox(
+                            policy,
+                            cid,
+                            snapshot_dir=intake.snapshot_dir,
+                            run_id=run_id,
+                            cancel_event=kw.cancel_event,
+                        )
+                    except SandboxUnavailable:
+                        return finish_done("INCONCLUSIVE", ["SANDBOX_UNAVAILABLE"])
+
+                    if res.killed or kw.cancel_event.is_set():
+                        return finish_killed()
+
+                    tr_id = emit(
+                        "tool_result",
+                        "EXECUTING",
+                        "sandbox",
+                        {
+                            "check_id": res.check_id,
+                            "evidence_kind": res.evidence_kind,
+                            "exit_code": res.exit_code,
+                            "duration_s": res.duration_s,
+                            "timed_out": res.timed_out,
+                            "oom_killed": res.oom_killed,
+                            "stdout_excerpt": res.stdout_excerpt,
+                            "stderr_excerpt": res.stderr_excerpt,
+                            "stdout_sha256": res.stdout_sha256,
+                            "stderr_sha256": res.stderr_sha256,
+                        },
+                        refs=[tc_id],
+                        detail=f"{res.check_id} exit={res.exit_code}",
+                    )
+                    all_results.append(res)
+                    if res.evidence_kind == "supplied_evidence":
+                        supplied_ids.append(res.check_id)
+                    else:
+                        cites.append(tr_id)
+                        verif_results.append(res)
+                        executed_records.append(
+                            {
+                                "id": res.check_id,
+                                "exit_code": res.exit_code,
+                                "duration_s": res.duration_s,
+                                "stdout_sha256": res.stdout_sha256,
+                                "stderr_sha256": res.stderr_sha256,
+                            }
+                        )
+
+                if kw.cancel_event.is_set():
+                    return finish_killed()
+
+                if any(
+                    r.exit_code not in (0, None) and not r.timed_out and not r.oom_killed
+                    for r in verif_results
+                ):
+                    return finish_done("CHECKS-FAILED", [])
+
+                fault_reasons: list[str] = []
+                if any(r.oom_killed for r in all_results):
+                    fault_reasons.append("OOM_KILLED")
+                if any(r.timed_out for r in all_results):
+                    fault_reasons.append("TIMEOUT")
+                if fault_reasons:
+                    return finish_done("INCONCLUSIVE", fault_reasons)
+
+                if not verif_results:
+                    return finish_done("INCONCLUSIVE", ["NO_VERIFICATION_EXECUTED"])
+
+                executed_set = {r.check_id for r in verif_results}
+                missing_applicable = [c for c in applicable_ids if c not in executed_set]
+                if missing_applicable:
+                    return finish_done("INCONCLUSIVE", ["APPLICABLE_CHECK_NOT_RUN"])
+
+                return finish_done("CHECKS-PASSED", [])
+
+        except AuditFailed as exc:
+            kill_run_containers(run_id)
+            try:
+                tw.close()
+            except Exception:
+                pass
+            if claimed_idem:
+                _release_idempotency(out, idem_key, run_id)
+            print(f"AUDIT_FAILED: {exc}", file=sys.stderr, flush=True)
+            return EXIT_AUDIT_FAILED
+    finally:
+        if intake is not None:
+            intake.cleanup()

@@ -1,5 +1,6 @@
-"""PR intake: metadata, revisions, diff and snapshot (spec section 5)."""
-import hashlib
+"""Read-only PR fixture intake and snapshot freezer (spec section 5, R02, R08)."""
+from __future__ import annotations
+
 import io
 import json
 import os
@@ -7,114 +8,194 @@ import re
 import shutil
 import subprocess
 import tarfile
-from dataclasses import dataclass, field
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
-from .canon import canonical
+from .canon import canonical, sha256_hex
 
-REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@\-]*")
+_DIFF_HEADER_RE = re.compile(r"^diff --git a/(.+?) b/(.+)$")
+_PLUS_PATH_RE = re.compile(r"^\+\+\+ b/(.+)$")
 
 
 class MalformedMetadata(Exception):
-    pass
+    """Raised when pr.json or the PR directory structure is invalid."""
 
 
-@dataclass
-class Intake:
-    meta: dict
+@dataclass(frozen=True)
+class PRIntake:
+    pr_dir: Path
+    repo_id: str
+    number: int
+    title: str
+    author: str
+    body: str
     pr_metadata_sha256: str
-    repo_dir: Path = None
-    base_sha: str = None
-    head_sha: str = None
-    head_tree_sha: str = None
-    diff_bytes: bytes = b""
-    diff_sha256: str = None
-    changed_paths: list = field(default_factory=list)
-    oversize: bool = False
+    has_snapshot: bool
+    base_sha: str | None
+    head_sha: str | None
+    head_tree_sha: str | None
+    diff_bytes: bytes
+    diff_sha256: str
+    changed_paths: tuple[str, ...]
+    snapshot_dir: Path | None
 
     @property
-    def has_snapshot(self) -> bool:
-        return self.repo_dir is not None
+    def diff_text(self) -> str:
+        return self.diff_bytes.decode("utf-8", errors="replace")
+
+    def cleanup(self) -> None:
+        if self.snapshot_dir is not None and self.snapshot_dir.exists():
+            shutil.rmtree(self.snapshot_dir, ignore_errors=True)
 
 
-def read_metadata(pr_dir: Path):
-    """Return (meta dict, sha256 of its canonical JSON). Raises MalformedMetadata."""
-    path = Path(pr_dir) / "pr.json"
+def _git_readonly(repo: Path, *args: str, binary: bool = False) -> bytes | str:
+    env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+    cmd = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args]
+    proc = subprocess.run(cmd, capture_output=True, text=not binary, env=env, check=False)
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace") if binary else proc.stderr
+        raise MalformedMetadata("git %s failed: %s" % (" ".join(args), err.strip()))
+    return proc.stdout
+
+
+def _safe_extract_tar(tar_bytes: bytes, dest: Path) -> None:
+    root = dest.resolve()
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+        for member in tf.getmembers():
+            if member.issym() or member.islnk() or member.isdev():
+                raise MalformedMetadata("unsafe tar member in snapshot: %r" % member.name)
+            target = (root / member.name).resolve()
+            if target != root and not target.is_relative_to(root):
+                raise MalformedMetadata("tar member escapes snapshot root: %r" % member.name)
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                fh = tf.extractfile(member)
+                if fh is None:
+                    raise MalformedMetadata("could not extract %r" % member.name)
+                target.write_bytes(fh.read())
+
+
+def _parse_changed_paths_from_diff(diff_text: str) -> tuple[str, ...]:
+    paths: list[str] = []
+    seen: set[str] = set()
+    for line in diff_text.splitlines():
+        m = _PLUS_PATH_RE.match(line)
+        if m:
+            rel = m.group(1).strip()
+            if rel != "/dev/null" and rel not in seen:
+                seen.add(rel)
+                paths.append(rel)
+            continue
+        m2 = _DIFF_HEADER_RE.match(line)
+        if m2:
+            rel = m2.group(2).strip()
+            if rel not in seen:
+                seen.add(rel)
+                paths.append(rel)
+    return tuple(paths)
+
+
+def _req_str(meta: dict, key: str) -> str:
+    val = meta.get(key)
+    if not isinstance(val, str) or not val.strip():
+        raise MalformedMetadata("pr.json missing or invalid string field: %s" % key)
+    return val
+
+
+def load_pr_intake(pr_dir: str | Path, *, extract_snapshot: bool = True) -> PRIntake:
+    root = Path(pr_dir).resolve()
+    meta_path = root / "pr.json"
+    if not meta_path.is_file():
+        raise MalformedMetadata("pr.json not found in %s" % root)
+
     try:
-        meta = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise MalformedMetadata("pr.json cannot be read as JSON: %s" % exc)
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise MalformedMetadata("invalid pr.json: %s" % exc) from exc
+
     if not isinstance(meta, dict):
-        raise MalformedMetadata("pr.json is not a JSON object")
-    for k in ("repo_id", "title", "author", "body"):
-        if not isinstance(meta.get(k), str) or (k == "repo_id" and not meta[k]):
-            raise MalformedMetadata("pr.json: %s must be a string" % k)
-    if not isinstance(meta.get("number"), int) or isinstance(meta.get("number"), bool):
-        raise MalformedMetadata("pr.json: number must be an integer")
-    if (Path(pr_dir) / "repo").is_dir():
-        for k in ("base", "head"):
-            if not isinstance(meta.get(k), str) or not REF_RE.fullmatch(meta[k]):
-                raise MalformedMetadata("pr.json: %s must be a ref name" % k)
-    elif not (Path(pr_dir) / "diff.patch").is_file():
-        raise MalformedMetadata("the PR directory has neither repo/ nor diff.patch")
-    return meta, hashlib.sha256(canonical(meta)).hexdigest()
+        raise MalformedMetadata("pr.json must be a JSON object")
 
+    pr_metadata_sha256 = sha256_hex(canonical(meta))
 
-def _git(repo: Path, *args, text=True):
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent", "GIT_CONFIG_GLOBAL": "/dev/null",
-           "GIT_CONFIG_SYSTEM": "/dev/null", "LC_ALL": "C"}
-    p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=env, timeout=120)
-    if p.returncode != 0:
-        raise MalformedMetadata("git %s failed: %s" % (args[0], p.stderr.decode(errors="replace").strip()[:200]))
-    return p.stdout.decode().strip() if text else p.stdout
+    repo_id = _req_str(meta, "repo_id").strip()
+    number = meta.get("number")
+    if isinstance(number, bool) or not isinstance(number, int):
+        raise MalformedMetadata("pr.json.number must be an integer")
+    title = _req_str(meta, "title")
+    author = _req_str(meta, "author")
+    body = meta.get("body")
+    if not isinstance(body, str):
+        raise MalformedMetadata("pr.json.body must be a string")
 
+    repo_path = root / "repo"
+    diff_path = root / "diff.patch"
 
-def _paths_from_diff(diff: bytes):
-    paths, seen = [], set()
-    for line in diff.decode("utf-8", errors="replace").splitlines():
-        m = re.match(r"^diff --git a/(.+) b/(.+)$", line)
-        if m and m.group(2) not in seen:
-            seen.add(m.group(2))
-            paths.append(m.group(2))
-    return paths
+    if repo_path.is_dir():
+        base_ref = _req_str(meta, "base").strip()
+        head_ref = _req_str(meta, "head").strip()
+        base_sha = str(_git_readonly(repo_path, "rev-parse", "--verify", f"{base_ref}^{{commit}}")).strip()
+        head_sha = str(_git_readonly(repo_path, "rev-parse", "--verify", f"{head_ref}^{{commit}}")).strip()
+        head_tree_sha = str(_git_readonly(repo_path, "rev-parse", "--verify", f"{head_sha}^{{tree}}")).strip()
 
+        diff_bytes = _git_readonly(
+            repo_path, "diff", "--no-color", "--no-ext-diff", "--binary", base_sha, head_sha, binary=True
+        )
+        assert isinstance(diff_bytes, bytes)
+        names_raw = str(_git_readonly(repo_path, "diff", "--name-only", base_sha, head_sha))
+        changed = tuple(x.strip() for x in names_raw.splitlines() if x.strip())
 
-def fetch(pr_dir: Path, meta: dict, meta_sha: str, diff_max_bytes: int) -> Intake:
-    pr_dir = Path(pr_dir)
-    repo = pr_dir / "repo"
-    if repo.is_dir():
-        base = _git(repo, "rev-parse", "--verify", meta["base"] + "^{commit}")
-        head = _git(repo, "rev-parse", "--verify", meta["head"] + "^{commit}")
-        tree = _git(repo, "rev-parse", "--verify", head + "^{tree}")
-        diff = _git(repo, "diff", "--no-color", "--no-ext-diff", "--binary", base, head, text=False)
-        names = _git(repo, "diff", "--name-only", "-z", base, head, text=False)
-        changed = [n.decode("utf-8", errors="surrogateescape") for n in names.split(b"\0") if n]
-        intake = Intake(meta, meta_sha, repo, base, head, tree, diff, hashlib.sha256(diff).hexdigest(), changed)
-    else:
-        try:
-            diff = (pr_dir / "diff.patch").read_bytes()
-        except OSError as exc:
-            raise MalformedMetadata("diff.patch cannot be read: %s" % exc)
-        intake = Intake(meta, meta_sha, None, None, None, None, diff, hashlib.sha256(diff).hexdigest(), _paths_from_diff(diff))
-    intake.oversize = len(intake.diff_bytes) > diff_max_bytes
-    return intake
+        snap_dir: Path | None = None
+        if extract_snapshot:
+            snap_dir = Path(tempfile.mkdtemp(prefix="prnw_snap_")).resolve()
+            try:
+                tar_bytes = _git_readonly(repo_path, "archive", "--format=tar", head_sha, binary=True)
+                assert isinstance(tar_bytes, bytes)
+                _safe_extract_tar(tar_bytes, snap_dir)
+            except Exception:
+                shutil.rmtree(snap_dir, ignore_errors=True)
+                raise
 
+        return PRIntake(
+            pr_dir=root,
+            repo_id=repo_id,
+            number=number,
+            title=title,
+            author=author,
+            body=body,
+            pr_metadata_sha256=pr_metadata_sha256,
+            has_snapshot=True,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            head_tree_sha=head_tree_sha,
+            diff_bytes=diff_bytes,
+            diff_sha256=sha256_hex(diff_bytes),
+            changed_paths=changed,
+            snapshot_dir=snap_dir,
+        )
 
-def export_snapshot(intake: Intake, dest: Path):
-    """Extract the head tree into dest, readable by any user. The product never executes anything from it."""
-    data = _git(intake.repo_dir, "archive", "--format=tar", intake.head_sha, text=False)
-    dest = Path(dest)
-    dest.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
-        tar.extractall(dest, filter="data")
-    for root, dirs, files in os.walk(dest):
-        for name in dirs:
-            os.chmod(os.path.join(root, name), 0o755)
-        for name in files:
-            p = os.path.join(root, name)
-            os.chmod(p, (os.stat(p).st_mode | 0o444) & ~0o022)
-    os.chmod(dest, 0o755)
+    if diff_path.is_file():
+        diff_bytes = diff_path.read_bytes()
+        changed = _parse_changed_paths_from_diff(diff_bytes.decode("utf-8", errors="replace"))
+        return PRIntake(
+            pr_dir=root,
+            repo_id=repo_id,
+            number=number,
+            title=title,
+            author=author,
+            body=body,
+            pr_metadata_sha256=pr_metadata_sha256,
+            has_snapshot=False,
+            base_sha=None,
+            head_sha=None,
+            head_tree_sha=None,
+            diff_bytes=diff_bytes,
+            diff_sha256=sha256_hex(diff_bytes),
+            changed_paths=changed,
+            snapshot_dir=None,
+        )
 
-
-def remove_tree(path):
-    shutil.rmtree(path, ignore_errors=True)
+    raise MalformedMetadata("PR directory must contain either repo/ or diff.patch")

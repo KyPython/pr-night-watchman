@@ -1,56 +1,83 @@
-"""Generic secret redaction (spec section 5, requirement R16).
+"""Generic secret and credential-assignment redactor (spec section 5, R16).
 
-Best effort for the listed shapes only. It does not catch a secret written in free prose, a value that is
-split or encoded, a value shorter than six characters, or a name that does not end in a listed word.
-Nothing here knows any value or token from any particular test or data set.
+Strictly generic patterns only; never hard-codes any benchmark or pack-specific tokens.
 """
+from __future__ import annotations
+
 import re
+from typing import Any
 
-REDACTED = "[REDACTED]"
-KEY_WORDS = {"key", "token", "secret", "password", "passwd", "credential", "credentials", "auth"}
+_SENSITIVE_LAST_SEGMENTS = frozenset(
+    {"key", "token", "secret", "password", "passwd", "credential", "credentials", "auth"}
+)
 
-_SPLIT = re.compile(r"[_\-.]+")
-_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
+)
+_BEARER_RE = re.compile(r"(\bBearer\s+)(\S{6,})", re.IGNORECASE)
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^\s/@:]+:)([^\s/@]+)(@[^\s/]+)")
+_JSON_PAIR_RE = re.compile(
+    r'"(?P<name>[A-Za-z_][A-Za-z0-9_.-]*)"(?P<sep>\s*:\s*)"(?P<val>[^"\s]{6,})"'
+)
+_ASSIGN_RE = re.compile(
+    r"(?P<prefix>\b(?:export\s+)?)(?P<name>[A-Za-z_][A-Za-z0-9_.-]*)"
+    r"(?P<sep>\s*(?:=|:)\s*)(?P<q>[\'\"]?)(?P<val>[^\s\'\"`<>,}\]]{6,})(?P=q)"
+)
 
-_PEM = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S)
-_PEM_OPEN = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*\Z", re.S)
-_BEARER = re.compile(r"(?i)(\bbearer\s+)([A-Za-z0-9._~+/=\-]{6,})")
-_URL = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://[^\s:/@]*:)([^\s@/]+)(@)")
-_JSON = re.compile(r'("([A-Za-z0-9_.\-]+)"\s*:\s*")([^"\\\n]{6,})(")')
-_ASSIGN = re.compile(r"""(?P<name>[A-Za-z_][A-Za-z0-9_.\-]*)(?P<sep>\s*[=:]\s*)(?P<q>["']?)(?P<val>[^\s"']{6,})""")
+
+def _split_name_segments(name: str) -> list[str]:
+    camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    camel_split = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", camel_split)
+    return [p.lower() for p in re.split(r"[_.-]+", camel_split) if p]
 
 
-def key_like(name: str) -> bool:
-    parts = []
-    for chunk in _SPLIT.split(name):
-        parts.extend(_CAMEL.split(chunk))
-    parts = [p for p in parts if p]
-    return bool(parts) and parts[-1].lower() in KEY_WORDS
+def _is_sensitive_name(name: str) -> bool:
+    parts = _split_name_segments(name)
+    return bool(parts) and parts[-1] in _SENSITIVE_LAST_SEGMENTS
+
+
+def _replace_json_pair(match: re.Match[str]) -> str:
+    name = match.group("name")
+    val = match.group("val")
+    if not _is_sensitive_name(name) or val == "[REDACTED]":
+        return match.group(0)
+    return f'"{name}"{match.group("sep")}"[REDACTED]"'
+
+
+def _replace_assignment(match: re.Match[str]) -> str:
+    name = match.group("name")
+    val = match.group("val")
+    if not _is_sensitive_name(name) or val == "[REDACTED]":
+        return match.group(0)
+    return "%s%s%s%s[REDACTED]%s" % (
+        match.group("prefix"),
+        name,
+        match.group("sep"),
+        match.group("q"),
+        match.group("q"),
+    )
 
 
 def redact_text(text: str) -> str:
+    """Redact PEM keys, URL userinfo passwords, Bearer tokens, JSON pairs, and assignments."""
     if not text:
         return text
-    text = _PEM.sub(REDACTED, text)
-    text = _PEM_OPEN.sub(REDACTED, text)
-    text = _BEARER.sub(lambda m: m.group(1) + REDACTED, text)
-    text = _URL.sub(lambda m: m.group(1) + REDACTED + m.group(3), text)
-    text = _JSON.sub(lambda m: (m.group(1) + REDACTED + m.group(4)) if key_like(m.group(2)) else m.group(0), text)
-
-    def assign(m):
-        if key_like(m.group("name")):
-            return m.group("name") + m.group("sep") + m.group("q") + REDACTED
-        return m.group(0)
-
-    return _ASSIGN.sub(assign, text)
+    out = _PEM_BLOCK_RE.sub("[REDACTED]", text)
+    out = _URL_USERINFO_RE.sub(r"\1[REDACTED]\3", out)
+    out = _BEARER_RE.sub(r"\1[REDACTED]", out)
+    out = _JSON_PAIR_RE.sub(_replace_json_pair, out)
+    out = _ASSIGN_RE.sub(_replace_assignment, out)
+    return out
 
 
-def redact_obj(obj):
-    """Redact every string inside a JSON-like structure. Keys are left as they are."""
+def redact_obj(obj: Any) -> Any:
+    """Recursively redact all string values inside JSON-serializable structures."""
     if isinstance(obj, str):
         return redact_text(obj)
     if isinstance(obj, list):
         return [redact_obj(x) for x in obj]
+    if isinstance(obj, tuple):
+        return [redact_obj(x) for x in obj]
     if isinstance(obj, dict):
-        return {k: redact_obj(v) for k, v in obj.items()}
+        return {str(k): redact_obj(v) for k, v in obj.items()}
     return obj
