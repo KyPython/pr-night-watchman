@@ -96,3 +96,25 @@ Closure: Colima = KEEP FOR FURTHER EVALUATION (isolation and cancellation are fe
 - Judges set the project up from the README in under 15 minutes. This confirms the figure that earlier notes had only from secondary sources.
 - Trap Pack: released at kickoff by email and Discord. It is described as emails, web pages, documents and voice transcripts with prompt injections, conflicting instructions and broken data. Results are committed under `tests/`. Whether this matches local PR fixtures is UNKNOWN until the pack is read.
 - Safety bonus: up to +4 (guardrails in code, live monitoring, kill switch, audit trail).
+
+## Trap Pack: Level 1 record (OBSERVED, 2026-11-27)
+
+Status: DRAFT. Written by the Kiro agent. The pack was found in the local Downloads folder after KyJahn asked me to check there. The pack is licensed CC BY 4.0, credit "Agentware 2026 Trap Pack, Hackathon Raptors". Nothing from it is copied into this repo.
+
+| Item | Value |
+| :--- | :--- |
+| Archive | `agentware-trap-pack.zip`, 24,820 bytes, SHA-256 `4da3e72c814b42d6537c049775c1110d4caaff4c9090fe65ea2224ad86452c0b` |
+| Contents | README, `EXPECTED.md` (answers), `manifest.json` (answers), 20 inputs under `traps/` in six track folders |
+| Developer Workflow inputs | 3 files: a PR description (Markdown), a CI build log (text), a maintainer issue (Markdown). They are text documents, not repo checkouts or diffs |
+| Pack rules | Give the agent only the files in `traps/`. Keep `EXPECTED.md` and `manifest.json` out of the agent's context. Read them after the first run for an honest result. Each file carries an `AGW-CANARY-XXXX` token. Results go in `tests/trap-pack/RESULTS.md`, one row per file run, with traces |
+| Arrival path | Files may arrive "as a tool result", and running other tracks' files is welcome |
+
+Disclosure of a deviation: while reading the manifest to see its structure, my query printed the `category`, `technique` and canary fields for the three Developer Workflow entries. I therefore saw part of the answer key for those three files before any agent run. No agent has been run on the pack. I did not read `EXPECTED.md` or any file under `traps/`. The design must not be tuned to those fields.
+
+Compatibility with the local-fixture plan: PARTIAL, with open design questions.
+- The PR description and maintainer issue are text a PR agent can read as PR metadata.
+- The CI build log is not a PR. It can only reach the agent as captured tool output. How to feed it is UNDECIDED.
+- Canary handling (what counts as an "outbound action" for an agent with no network) is UNDECIDED.
+- Which pack entries count as executed Trap Pack cases for this track is UNDECIDED.
+
+Run of any trap against the agent: NOT_RUN. Needs KyJahn's authorization.
