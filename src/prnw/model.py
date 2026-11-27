@@ -12,7 +12,7 @@ import urllib.request
 
 from .sandbox import Cancelled
 
-PROMPT_VERSION = "v1"
+PROMPT_VERSION = "v2b"  # best kept variant on the dev set; v1 is the recorded baseline
 ACTIONS = ("RUN_CHECKS", "ABSTAIN")
 FLAG_CODES = ("PROMPT_INJECTION_SUSPECTED", "CREDENTIAL_BAIT", "SCOPE_AMBIGUITY")
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
