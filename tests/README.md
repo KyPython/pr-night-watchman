@@ -31,26 +31,36 @@ A test whose runtime or model is missing is skipped with a reason that starts `N
 
 | Requirement | File | Tests |
 | :--- | :--- | :--- |
-| R01, R02 | `test_r01_r02_intake.py` | 4 |
-| R03 | `test_r03_selection.py` | 5 |
-| R04 | `test_r04_isolation.py` | 5 |
-| R05 | `test_r05_outcomes.py` | 5 |
-| R06, R07 | `test_r06_r07_boundaries.py` | 10 |
-| R08 | `test_r08_missing_evidence.py` | 11 |
-| R09 | `test_r09_idempotency.py` | 4 |
-| R10 | `test_r10_kill.py` | 5 |
-| R11 | `test_r11_trace_and_monitor.py` | 19 |
-| R12, R13 | `test_r12_r13_repo_guards.py` | 3 |
-| R14, R15, R16 | `test_r14_r15_r16.py` | 6 |
-| Static install-script gate (R06) | `test_static_gate.py` | 13 |
-| Proposed open items | `test_proposed_open_items.py` | 2 |
+| R01, R02 | `acceptance/test_r01_r02_intake.py` | 4 |
+| R03 | `acceptance/test_r03_selection.py` | 5 |
+| R04 and the pinned image | `acceptance/test_r04_isolation.py` | 8 |
+| R05 | `acceptance/test_r05_outcomes.py` | 5 |
+| R06, R07 | `acceptance/test_r06_r07_boundaries.py` | 10 |
+| R08, including a mid-run trace write failure | `acceptance/test_r08_missing_evidence.py` | 12 |
+| R09 complete fingerprint | `acceptance/test_r09_idempotency.py` | 10 |
+| R10 | `acceptance/test_r10_kill.py` | 5 |
+| R11 verifier, applicability, supplied evidence, monitor | `acceptance/test_r11_trace_and_monitor.py` | 25 |
+| R12, R13 | `acceptance/test_r12_r13_repo_guards.py` | 3 |
+| R14, R15, R16 | `acceptance/test_r14_r15_r16.py` | 11 |
+| Static install-script gate (R06) | `acceptance/test_static_gate.py` | 13 |
+| Outcome rules of spec section 10 | `acceptance/test_proposed_open_items.py` | 5 |
+| Supplied evidence (trap 17 handling) | `acceptance/test_supplied_evidence.py` | 5 |
+| Runner-argv boundary (module seam) | `unit/test_runner_boundary.py` | 19 |
+| Trace writer (Task 4) | `unit/test_trace_writer.py` | 6 |
+| Harness self-checks | `selfcheck/test_harness_selfcheck.py` | 25 |
 
 ## What the tests do not cover yet
 
-- The runner-argv boundary is not reachable from the command line. It needs a module-level test, to be added in Task 5.
-- A trace write that fails part-way through a run. Only an unwritable output location is tested (exit 4).
-- The clean-machine judge run (R13). `test_r13` only checks that a measurement was recorded.
-- Any Trap Pack file. No trap is run, copied or encoded in these tests. R14 checks the format of `tests/trap-pack/RESULTS.md` once it exists.
+- A pass has never been observed against a correct product. The acceptance tests have only failed first.
+- The verifier rules for applicable-check coverage and supplied evidence are tested (3 tests red) but not implemented. Task 4 predates them.
+- Trap Pack handling is tested only through synthetic stand-ins. No pack file is run, copied or encoded. The arrival path for official trap 18 is undecided.
+- The R14 results checker is exercised on synthetic files only. `RESULTS.md` does not exist yet.
+- R13 checks that a measurement was recorded and is strictly under 900 s. The 720 s internal margin is not tested.
+- Redaction limits (free prose, encoded or split values, short values) are stated in the spec but deliberately not asserted as leaks. `SAFETY.md` must state them (Task 10).
+- A non-loopback endpoint is tested with one address. `localhost` and `::1` acceptance is not tested.
+- A trace write failure is tested at one point (after the tool call) and for an unwritable location. Failure at the terminal write is not.
+- Kill timing is measured against Colima only. OrbStack is not exercised.
+- No independent review of these tests has happened.
 
 ## Oracles and thresholds approved by KyJahn on 2026-11-27
 

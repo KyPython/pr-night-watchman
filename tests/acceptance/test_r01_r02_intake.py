@@ -43,6 +43,11 @@ def test_r02_envelope_pins_resolved_revisions_and_hashes(runner, policy, make_st
     assert trig["diff_sha256"] == sha(diff)
     assert env["pins"]["policy_sha256"] == sha(pol.read_bytes())
     assert env["pins"]["model_digest"] == sha(runner.model_file.read_bytes())
+    assert env["pins"]["sandbox_image_digest"] == fx.IMAGE_DIGEST, "the envelope must pin the policy's image digest"
+    import json
+    from harness.trace_ref import canonical
+    meta = json.loads((pr.path / "pr.json").read_text())
+    assert trig["pr_metadata_sha256"] == sha(canonical(meta)), "PR metadata hash differs from an independent computation"
 
 
 @pytest.mark.infra

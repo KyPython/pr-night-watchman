@@ -110,3 +110,36 @@ def test_r08_an_unwritable_trace_location_stops_the_run_before_any_launch(runner
     assert res.returncode == 4, "expected AUDIT_FAILED (exit 4), got %s" % res.returncode
     assert "AUDIT_FAILED" in (res.stdout + res.stderr)
     assert res.docker_runs() == [], "work started although the audit trail could not be written"
+
+
+@pytest.mark.mock_model
+@pytest.mark.real_sandbox
+def test_r08_a_trace_write_failure_part_way_through_a_run_stops_it_honestly(runner, policy, make_stub):
+    """The kernel's file-size limit makes a write fail mid-run, so the product needs no test hook.
+
+    A baseline run measures where the tool_call line ends. The limited run is cut off inside the next line.
+    """
+    pr = fx.build_pr(runner.tmp, "valid_fix")
+    ref = runner.stub_ref(make_stub([plan(["unit_tests"])]))
+    base = runner.run(pr.path, policy(), ref, out=runner.tmp / "o_base")
+    lines = (base.run_dir / "trace.jsonl").read_text().splitlines(keepends=True)
+    call_idx = next(i for i, e in enumerate(base.events()) if e["kind"] == "tool_call")
+    through_call = sum(len(l.encode()) for l in lines[: call_idx + 1])
+    limit = through_call + 40
+    assert limit < through_call + len(lines[call_idx + 1].encode()), "the next line is too short for the limit to fall inside it"
+    res = runner.run(pr.path, policy(), ref, out=runner.tmp / "o_limited", rlimit_fsize=limit)
+    assert res.returncode == 4, "expected AUDIT_FAILED (exit 4), got %s: %r" % (res.returncode, res.stderr[-200:])
+    assert "AUDIT_FAILED" in (res.stdout + res.stderr)
+    rid = res.run_id
+    assert containers(rid) == [], "the run's container was left behind"
+    events = res.events()
+    assert events[-1]["kind"] == "tool_call", "the trace should end at the last line that fit"
+    assert not [e for e in events if e["kind"] in ("outcome", "terminal")]
+    rc, out = runner.verify(res.run_dir / "trace.jsonl")
+    assert rc == 1 and out.startswith("VERIFY FAIL UNSEALED"), "the preserved prefix must verify as unsealed: " + out
+    assert "CHECKS-PASSED" not in res.all_output_text(), "a success was claimed after the audit trail failed"
+    report = res.run_dir / "report.json"
+    if report.exists():
+        import json
+        rep = json.loads(report.read_text())
+        assert rep["terminal_state"] == "AUDIT_FAILED" and rep["outcome"] is None

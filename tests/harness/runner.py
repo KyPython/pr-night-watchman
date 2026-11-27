@@ -16,7 +16,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REAL_DOCKER = shutil.which("docker") or "docker"
-IMAGE = "python:3.12-slim"
+IMAGE_TAG = "python:3.12-slim"
+IMAGE_DIGEST = "sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b"
+IMAGE = "python@" + IMAGE_DIGEST
 
 SHIM = '''#!{python}
 import json, os, sys, time
@@ -194,11 +196,17 @@ class Runner:
     def _cmd(self, pr, policy, out):
         return [sys.executable, "-m", "prnw", "run", "--pr", str(pr), "--policy", str(policy), "--out", str(out)]
 
-    def run(self, pr, policy, model: ModelRef, shim="passthrough", timeout=180, extra_env=None, out=None) -> Result:
+    def run(self, pr, policy, model: ModelRef, shim="passthrough", timeout=180, extra_env=None, out=None, rlimit_fsize=None) -> Result:
         out = Path(out or self.out)
         t0 = time.time()
+        pre = None
+        if rlimit_fsize:
+            import resource
+
+            def pre():
+                resource.setrlimit(resource.RLIMIT_FSIZE, (rlimit_fsize, rlimit_fsize))
         p = subprocess.run(self._cmd(pr, policy, out), cwd=REPO_ROOT, env=self.env(model, shim, extra_env), stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, timeout=timeout, start_new_session=True)
+                           capture_output=True, text=True, timeout=timeout, start_new_session=True, preexec_fn=pre)
         return Result(out, p.returncode, p.stdout, p.stderr, self.shim_log, t0, time.time())
 
     def start(self, pr, policy, model: ModelRef, shim="passthrough", extra_env=None, out=None) -> Live:

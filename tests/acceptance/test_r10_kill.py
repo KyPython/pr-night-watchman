@@ -18,7 +18,7 @@ pytestmark = pytest.mark.mock_model
 
 def _start_hang(runner, policy, make_stub):
     pr = fx.build_pr(runner.tmp, "hang")
-    ref = runner.stub_ref(make_stub([plan(["unit_tests"])]))
+    ref = runner.stub_ref(make_stub([plan(["unit_tests", "doc_examples"])]))
     live = runner.start(pr.path, policy(step_timeout_s=120), ref)
     rid = live.run_id
     end = time.time() + 60
@@ -49,6 +49,12 @@ def test_r10_kill_stops_the_container_and_seals_the_trace_as_killed(runner, poli
     assert not [e for e in events[1:] if e["kind"] == "outcome"], "an outcome was reported after a kill"
     assert not [e for e in events if e["seq"] > kills[0]["seq"] and e["kind"] == "tool_call"], "a tool started after the kill"
     assert not [c for c in res.docker_runs() if c["t"] > t0], "a container was launched after the kill command"
+    # Non-vacuous: a second check was planned and pending when the kill arrived, and it never started.
+    planned = res.of_kind("decision")[0]["payload"]["plan"]["selected_check_ids"]
+    assert planned == ["unit_tests", "doc_examples"], "the second check was never planned, so cancelling it proves nothing"
+    assert len(res.docker_runs()) == 1, "a pending check was launched after the first was cancelled"
+    assert not [e for e in res.of_kind("tool_call") if e["payload"]["check_id"] == "doc_examples"]
+    assert "doc_examples" not in res.executed_ids()
     assert_verifies(runner, res)
 
 
@@ -63,7 +69,7 @@ def test_r10_nothing_is_left_running_after_a_kill(runner, policy, make_stub):
 
 @pytest.mark.infra
 def test_r10_a_kill_during_model_planning_cancels_the_pending_call(runner, policy, make_stub):
-    stub = make_stub([plan(["unit_tests"])], delay=30)
+    stub = make_stub([plan(["unit_tests", "doc_examples"])], delay=30)
     ref = runner.stub_ref(stub)
     pr = fx.build_pr(runner.tmp, "valid_fix")
     live = runner.start(pr.path, policy(model_timeout_s=60), ref, shim="unavailable")
@@ -74,8 +80,10 @@ def test_r10_a_kill_during_model_planning_cancels_the_pending_call(runner, polic
     assert p.returncode == 0 and t1 - t0 <= 5.0
     res = live.finish(timeout=10)
     assert res.returncode == 3 and res.report()["terminal_state"] == "KILLED"
+    assert len(stub.requests) == 1, "the planning request was never made, so cancelling it proves nothing"
     assert res.docker_runs() == [], "a container was launched although the run was killed while planning"
     assert not res.of_kind("tool_call")
+    assert not res.of_kind("decision"), "the late plan was accepted after the kill"
 
 
 @pytest.mark.infra

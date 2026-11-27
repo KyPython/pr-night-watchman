@@ -55,7 +55,7 @@ def sandbox_ready():
         pytest.skip("NOT_RUN: container runtime not reachable: %s" % p.stderr.strip()[:200])
     q = subprocess.run([REAL_DOCKER, "image", "inspect", IMAGE], capture_output=True, text=True)
     if q.returncode != 0:
-        pytest.skip("NOT_RUN: image %s is not present locally. Pull it before the run." % IMAGE)
+        pytest.skip("NOT_RUN: image %s is not present locally. Pull python:3.12-slim and confirm its digest first." % IMAGE)
     return True
 
 

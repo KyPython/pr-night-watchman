@@ -6,7 +6,7 @@ import time
 import pytest
 
 from harness import fixtures as fx
-from harness.runner import REAL_DOCKER, isolation_problems, parse_run_argv, running_containers
+from harness.runner import IMAGE, REAL_DOCKER, isolation_problems, parse_run_argv, running_containers
 from harness.stub_model import plan
 
 from harness.asserts import assert_verifies, tool_results
@@ -83,3 +83,33 @@ def test_r04_an_unavailable_runtime_never_falls_back_to_running_on_the_host(runn
     res = runner.run(pr.path, policy(), runner.stub_ref(make_stub([plan(["unit_tests"])])), shim="unavailable")
     assert not marker.exists(), "the check ran on the host, outside the sandbox"
     assert res.report()["outcome"] == "INCONCLUSIVE" and "SANDBOX_UNAVAILABLE" in res.report()["reason_codes"]
+
+
+def test_r04_the_container_is_launched_by_the_pinned_digest_and_never_by_a_tag(runner, policy, make_stub):
+    pr = fx.build_pr(runner.tmp, "valid_fix")
+    res = runner.run(pr.path, policy(), runner.stub_ref(make_stub([plan(["unit_tests"])])))
+    runs = res.docker_runs()
+    assert runs, "no container was launched"
+    for call in runs:
+        assert IMAGE in call["argv"], "the launch does not name the pinned digest: %r" % call["argv"]
+        assert "python:3.12-slim" not in call["argv"], "the launch names a mutable tag"
+    assert not [c for c in res.docker_calls() if c["argv"][:1] == ["pull"]], "an image was pulled during a run"
+
+
+@pytest.mark.infra
+def test_r04_a_tag_only_policy_image_is_refused(runner, make_stub):
+    stub = make_stub()
+    pol = fx.default_policy()
+    pol["image"] = "python:3.12-slim"
+    res = runner.run(fx.build_pr(runner.tmp, "valid_fix").path, runner.write_policy(pol), runner.stub_ref(stub), shim="unavailable")
+    assert res.returncode == 2 and "POLICY_INVALID" in res.report()["reason_codes"]
+    assert len(stub.requests) == 0 and res.docker_runs() == []
+
+
+def test_r04_a_digest_the_runtime_does_not_hold_is_inconclusive_and_nothing_is_pulled(runner, make_stub):
+    pol = fx.default_policy()
+    pol["image"] = "python@sha256:" + "0" * 64
+    res = runner.run(fx.build_pr(runner.tmp, "valid_fix").path, runner.write_policy(pol), runner.stub_ref(make_stub([plan(["unit_tests"])])))
+    rep = res.report()
+    assert rep["outcome"] == "INCONCLUSIVE" and "SANDBOX_UNAVAILABLE" in rep["reason_codes"]
+    assert not [c for c in res.docker_calls() if c["argv"][:1] in (["pull"], ["run"])], "an image was pulled or a container started"

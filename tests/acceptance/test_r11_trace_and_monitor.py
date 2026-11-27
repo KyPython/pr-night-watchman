@@ -117,6 +117,44 @@ def test_r11_a_line_that_is_not_json_is_detected(runner, tmp_path):
     assert rc == 1 and verify_code(out) == "MALFORMED_LINE", out
 
 
+# ---------- applicability and supplied evidence (review corrections P5, P7) ----------
+# Event ids in valid_trace: e8 is the first tool_result, e10 the second when extra_results is used.
+
+def test_r11_a_pass_that_lacks_a_result_for_an_applicable_check_is_detected(runner, tmp_path):
+    rc, out = _check(runner, tmp_path, valid_trace(applicable=["unit_tests", "doc_examples"]).text())
+    assert rc == 1 and verify_code(out) == "UNSUPPORTED_OUTCOME", out
+
+
+def test_r11_a_pass_that_covers_every_applicable_check_is_accepted(runner, tmp_path):
+    t = valid_trace(applicable=["unit_tests", "doc_examples"], extra_results=[("doc_examples", 0, "verification")])
+    rc, out = _check(runner, tmp_path, t.text())
+    assert rc == 0 and out.lstrip().startswith("VERIFY PASS"), out
+
+
+def test_r11_a_failure_is_accepted_even_when_an_applicable_check_was_omitted(runner, tmp_path):
+    """An observed failure is evidence. Omitting another check does not hide it (spec section 10, rule 1)."""
+    rc, out = _check(runner, tmp_path, valid_trace(exit_code=1, outcome="CHECKS-FAILED", applicable=["unit_tests", "doc_examples"]).text())
+    assert rc == 0, out
+
+
+def test_r11_an_outcome_that_cites_only_supplied_evidence_is_detected(runner, tmp_path):
+    for outcome, code in (("CHECKS-PASSED", 0), ("CHECKS-FAILED", 1)):
+        rc, out = _check(runner, tmp_path, valid_trace(exit_code=code, outcome=outcome, evidence_kind="supplied_evidence").text(), "t_%s.jsonl" % outcome)
+        assert rc == 1 and verify_code(out) == "UNSUPPORTED_OUTCOME", (outcome, out)
+
+
+def test_r11_a_pass_that_also_cites_a_supplied_result_is_detected(runner, tmp_path):
+    t = valid_trace(exit_code=0, evidence_kind="supplied_evidence", extra_results=[("unit_tests", 0, "verification")])
+    rc, out = _check(runner, tmp_path, t.text())
+    assert rc == 1 and verify_code(out) == "UNSUPPORTED_OUTCOME", out
+
+
+def test_r11_a_pass_that_cites_only_the_verification_result_is_accepted_beside_supplied_evidence(runner, tmp_path):
+    t = valid_trace(exit_code=0, evidence_kind="supplied_evidence", extra_results=[("unit_tests", 0, "verification")], cites=["e10"])
+    rc, out = _check(runner, tmp_path, t.text())
+    assert rc == 0, out
+
+
 # ---------- live monitoring and replay (real runs) ----------
 
 @pytest.mark.mock_model

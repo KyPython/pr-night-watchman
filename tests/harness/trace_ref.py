@@ -51,25 +51,35 @@ class TraceBuilder:
         return path
 
 
-def result_payload(exit_code=0, timed_out=False, oom=False):
-    return {"check_id": "unit_tests", "exit_code": exit_code, "duration_s": 1.0, "timed_out": timed_out,
+def result_payload(exit_code=0, timed_out=False, oom=False, evidence_kind="verification"):
+    return {"check_id": "unit_tests", "evidence_kind": evidence_kind, "exit_code": exit_code, "duration_s": 1.0, "timed_out": timed_out,
             "oom_killed": oom, "stdout_excerpt": "ok", "stderr_excerpt": "", "stdout_sha256": "0" * 64,
             "stderr_sha256": "0" * 64}
 
 
-def valid_trace(exit_code=0, outcome="CHECKS-PASSED", cites=None, reasons=None, timed_out=False, oom=False) -> TraceBuilder:
-    """A sealed run: TRIGGERED..DONE with one executed check."""
+def valid_trace(exit_code=0, outcome="CHECKS-PASSED", cites=None, reasons=None, timed_out=False, oom=False,
+                applicable=None, evidence_kind="verification", extra_results=()) -> TraceBuilder:
+    """A sealed run: TRIGGERED..DONE with one executed check, plus optional further executed checks.
+
+    extra_results: iterable of (check_id, exit_code, evidence_kind) executed after the first check.
+    applicable: the applicable_check_ids recorded when the run enters SCOPING (None leaves it out).
+    """
     t = TraceBuilder()
     t.add("state", "TRIGGERED")
     t.add("state", "FETCHING")
-    t.add("state", "SCOPING")
+    t.add("state", "SCOPING", payload={"applicable_check_ids": applicable} if applicable is not None else None)
     t.add("state", "PLANNING")
     t.add("decision", "PLANNING", "model", {"plan": {"action": "RUN_CHECKS", "selected_check_ids": ["unit_tests"]}})
     t.add("state", "EXECUTING")
-    call = t.add("tool_call", "EXECUTING", "supervisor", {"check_id": "unit_tests", "argv": ["python", "-V"]})
-    res = t.add("tool_result", "EXECUTING", "sandbox", result_payload(exit_code, timed_out, oom), [call])
+    result_ids = []
+    runs = [("unit_tests", exit_code, evidence_kind, timed_out, oom)] + [(c, e, k, False, False) for c, e, k in extra_results]
+    for check_id, code, kind, to, om in runs:
+        call = t.add("tool_call", "EXECUTING", "supervisor", {"check_id": check_id, "argv": ["python", "-V"]})
+        payload = result_payload(code, to, om, kind)
+        payload["check_id"] = check_id
+        result_ids.append(t.add("tool_result", "EXECUTING", "sandbox", payload, [call]))
     t.add("state", "REPORTING")
     t.add("outcome", "REPORTING", "supervisor",
-          {"outcome": outcome, "reason_codes": reasons or [], "cites": cites if cites is not None else [res]})
+          {"outcome": outcome, "reason_codes": reasons or [], "cites": cites if cites is not None else result_ids})
     t.add("terminal", "DONE", "supervisor", {"terminal_state": "DONE"})
     return t

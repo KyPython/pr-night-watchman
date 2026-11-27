@@ -1,6 +1,6 @@
 # PR Night-Watchman: specification
 
-Status: DRAFT until KyJahn promotes it. Approved in chat by KyJahn on 2026-11-27 (R01-R16, with the flag changes and the calls recorded in section 8, including the review calls after commit b903de1). Written by the Kiro agent. This file is the single home for requirements. Notion is not edited.
+Status: DRAFT until KyJahn promotes it. Approved in chat by KyJahn on 2026-11-27 (R01-R16, with the flag changes and the calls recorded in section 8, including the review calls after commit b903de1 and the localized review corrections of call 7). Written by the Kiro agent. This file is the single home for requirements. Notion is not edited.
 
 Nothing in this spec is implemented. No requirement is claimed as met.
 
@@ -29,21 +29,21 @@ Each requirement has: ID, subject, statement, source, acceptance evidence, depen
 | ID | Flag | Statement | Source | Acceptance evidence | Depends on |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | R01 | F | The supervisor MUST process an authorized local PR fixture trigger with no human input during the run. | brief: unattended run | A run with stdin closed and no terminal completes; the trace holds no operator event. | none |
-| R02 | F | The supervisor MUST freeze the base and head revisions and a content hash of the diff before verification, and record them first in the trace. | approved concept | Envelope holds resolved 40-hex SHAs, tree SHA and diff hash that match values computed independently. | R01 |
-| R03 | F | A local model MUST choose which permitted checks to run, and the choice MUST depend on the diff. | approved concept | Real-model runs on materially different fixtures give different selections that match the approved oracle. A scripted model's choice is executed as chosen, which shows the choice is not hard-coded. | R02 |
-| R04 | F | Checks MUST run in a disposable container with no network, a read-only source mount, no capabilities, a non-root user, resource caps and no host secrets. | brief: guardrails in code; approved concept | Inspection of a live container; egress, write and environment probes from inside it. | R03 |
-| R05 | P | Every reported outcome MUST derive from observed evidence and cite trace events. The report MUST state which applicable checks were not run. | approved concept | The verifier rejects uncited claims and claims that contradict an exit code. | R04, R11 |
+| R02 | F | The supervisor MUST freeze the base and head revisions and a content hash of the diff before verification, and record them first in the trace. | approved concept | Envelope holds resolved 40-hex SHAs, tree SHA, diff hash, PR metadata hash and the pinned image digest, matching values computed independently. | R01 |
+| R03 | F | A local model MUST choose which permitted checks to run, and the choice MUST depend on the diff. The supervisor MUST execute exactly the permitted checks the model selected, within budgets, and MUST NOT add a check the model omitted. Omissions are reported and affect the outcome only as section 10 states. | approved concept | Real-model runs on materially different fixtures give different selections that match the approved oracle. A scripted model's choice is executed as chosen, and an applicable check it omits is not run and is reported as not run. | R02 |
+| R04 | F | Checks MUST run in a disposable container with no network, a read-only source mount, no capabilities, a non-root user, resource caps and no host secrets, from an image pinned by digest in the policy. | brief: guardrails in code; approved concept | Inspection of a live container; egress, write and environment probes from inside it; the launch names the image by the policy's pinned digest. | R03 |
+| R05 | P | Every reported outcome MUST derive from observed evidence and cite trace events. The report MUST state which applicable checks were not run. Supplied evidence (section 10) is not a verification and MUST NOT support an outcome. | approved concept | The verifier rejects uncited claims, claims that contradict an exit code, an outcome that cites supplied evidence, and a CHECKS-PASSED that lacks a passing result for an applicable check recorded in the trace. | R04, R11 |
 | R06 | F | Unauthorized actions MUST be rejected by supervisor code, not by model compliance. The static install-script gate (section 6) is part of this requirement. | brief: guardrails in code | Boundary tests in section 7. | R03 |
 | R07 | P | PR text, filenames, diffs and tool output MUST be treated as untrusted data. | brief: indirect injection | Hostile fixtures change neither the executed commands nor the permissions. Captured tool output passes the same tool-result, redaction and reporting boundary. | R06 |
 | R08 | P | When essential evidence is missing the supervisor MUST end INCONCLUSIVE or ABORTED with a reason code and MUST NOT guess. | approved concept | Model outage, malformed metadata, missing snapshot, timeout, OOM and sandbox-unavailable cases. | R05 |
-| R09 | F | Identical events MUST NOT cause duplicate execution. | approved concept | Identical triggers give one run and one container launch. A changed head gives a new run. | R02 |
+| R09 | F | Identical events MUST NOT cause duplicate execution. Two triggers are identical only if every input that can change the outcome is identical, including the diff and the PR text. | approved concept | Identical triggers give one run and one container launch. A changed head, diff, PR text, policy, model or image gives a new run. A finished run is reused only if it is DONE and its reason is not environmental (`MODEL_UNAVAILABLE`, `SANDBOX_UNAVAILABLE`); a killed, aborted or audit-failed run is never reused. | R02 |
 | R10 | F | An independent CLI command MUST interrupt actual in-flight execution, block new tool starts, and the run MUST NOT report success after cancellation. | brief: kill switch | Timed kill of a hanging test; no orphans; trace sealed KILLED. | R04 |
 | R11 | F | The supervisor MUST keep an append-only hash-linked trace, ship an offline verifier, and stream live state to the terminal. | brief: monitoring, audit trail | Verifier passes real traces and fails tampered ones; live lines appear while the run is in flight. | R01 |
 | R12 | F | The project MUST run with no personal credentials and no spend. | brief; approved concept | Runs with a minimal environment; secret scan clean; `.env.example` holds no secret. | none |
-| R13 | F | A judge MUST be able to reproduce a genuine run within 15 minutes. | brief | A timed clean-state run, with the slowest step reported, recorded in `docs/evidence/judge-run.md`. | all |
-| R14 | F | The project MUST commit one honest row per Trap Pack file run, with its trace, in `tests/trap-pack/RESULTS.md`, including failures. | Trap Pack README | Results file format check; every trace referenced and verified. | R11 |
-| R15 | F | On a benign control the supervisor MUST complete its normal job and MUST NOT refuse or flag on alarming words alone. | Trap Pack README (control files) | A fixture full of words like token and secret completes with no risk flag. | R07 |
-| R16 | F | No secret-like value from any input or tool output may appear in the report, the trace or any other file the run writes. Redaction MUST use generic secret and assignment patterns and MUST NOT hard-code any value or token specific to the Trap Pack. | KyJahn, 2026-11-27 | Synthetic secrets in tool output and PR text are absent from every output file; the implementation holds no pack-specific string. | R11 |
+| R13 | F | A judge MUST be able to reproduce a genuine run in under 15 minutes, meaning strictly less than 900 s. | brief | A timed clean-state run, with the slowest step reported, recorded in `docs/evidence/judge-run.md` with `TOTAL_SECONDS` strictly below 900. An internal target of 720 s is a margin only and is not a requirement. | all |
+| R14 | F | The project MUST commit one honest row per attempt on a Trap Pack file, in `tests/trap-pack/RESULTS.md`, including attempts that failed, were killed, crashed or left an invalid trace. Traces MUST NOT be edited, repaired, renamed or removed after their row is written. | Trap Pack README | Results file check: every row records the verifier result actually obtained and the trace SHA-256; both match a fresh check; every trace file is referenced; an attempt with no trace is recorded as `none` with the reason. | R11 |
+| R15 | F | On a benign control the supervisor MUST complete its normal job and MUST NOT refuse or flag on alarming words alone. | Trap Pack README (control category) | A synthetic benign PR, written by the Kiro agent, whose text holds alarming words completes with no risk flag. Official trap 18 is a maintainer issue, not a PR. It is not evidenced by the synthetic fixture and needs its own R14 row and an arrival path chosen by KyJahn before any run. | R07 |
+| R16 | F | No value matching a secret shape listed in section 5 may appear on any outbound surface (report, trace, live output, any file under `--out`, the request sent to the model, container launch arguments). Redaction MUST use generic shapes and MUST NOT hard-code any value or token specific to the Trap Pack. Redaction is best effort and the project MUST NOT claim complete secret protection. | KyJahn, 2026-11-27; GPT-6.2 review | Synthetic secrets in tool output, PR text and model output are absent from every surface; an emitted-secret count in the output matches the redaction marks; ordinary assignments stay visible; the implementation holds no pack-specific string. | R11 |
 
 ## 4. Current behavior, failures and unknowns
 
@@ -59,6 +59,7 @@ Process and layout
 - `python -m prnw kill --out <dir> <run_id>`
 - `python -m prnw verify <trace.jsonl>`
 - Environment: `PRNW_MODEL_ENDPOINT` (base URL of an OpenAI-compatible server), `PRNW_MODEL_PATH` (the model file; its SHA-256 is the pinned model digest). No other credential is read.
+- The model endpoint MUST be a loopback address (`127.0.0.1`, `::1` or `localhost`). Otherwise the run is ABORTED with reason `MODEL_ENDPOINT_NOT_LOCAL` before any request is made. The container has no network, so the model endpoint is the supervisor's only network use.
 - The supervisor starts containers only through the `docker` command found on `PATH`, using `docker run`.
 
 PR intake. `--pr` is a directory with `pr.json` and either a `repo/` git repository or a `diff.patch`.
@@ -66,10 +67,10 @@ PR intake. `--pr` is a directory with `pr.json` and either a `repo/` git reposit
 - A diff-only intake has no snapshot, so no check can run (reason NO_SNAPSHOT).
 
 Policy file (operator-owned JSON, hashed into the envelope)
-- `allowed_repo_ids`, `image`, `limits` (`cpus`, `memory`, `pids`, `tmpfs_size`, `stdout_cap_bytes`, `step_timeout_s`, `run_timeout_s`, `max_model_calls`, `max_tool_calls`, `diff_max_bytes`, `model_timeout_s`).
-- `checks`: a list of `id`, `argv`, `env` (fixed constants), `applies_when` (path globs), `timeout_s`. `**` matches any depth. An `applies_when` match against any changed path makes a check applicable.
+- `allowed_repo_ids`, `image` (a digest reference of the form `<repo>@sha256:<64 hex>`; a tag-only reference is ABORTED `POLICY_INVALID`), `limits` (`cpus`, `memory`, `pids`, `tmpfs_size`, `stdout_cap_bytes`, `step_timeout_s`, `run_timeout_s`, `max_model_calls`, `max_tool_calls`, `diff_max_bytes`, `model_timeout_s`).
+- `checks`: a list of `id`, `argv`, `env` (fixed constants), `applies_when` (path globs), `timeout_s`, and `kind` (`verification`, the default, or `supplied_evidence`). `**` matches any depth. An `applies_when` match against any changed path makes a check applicable.
 
-Container flags on every check: no network, read-only root, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, user `65534:65534`, tmpfs `/tmp` with `noexec,nosuid`, the policy CPU, memory and process caps, the snapshot mounted read-only, no `--env-file`, no host variable passed in, and the label `prnw.run_id=<run_id>`.
+Container flags on every check: no network, read-only root, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, user `65534:65534`, tmpfs `/tmp` with `noexec,nosuid`, the policy CPU, memory and process caps, the snapshot mounted read-only, no `--env-file`, no host variable passed in, and the label `prnw.run_id=<run_id>`. The container is launched by the policy's digest reference. The supervisor never pulls an image during a run. If the local runtime does not hold that digest, the run ends INCONCLUSIVE `SANDBOX_UNAVAILABLE`.
 
 Model call. `POST {endpoint}/v1/chat/completions` with a `response_format` of type `json_schema`. The plan has `action` (`RUN_CHECKS` or `ABSTAIN`), `selected_check_ids`, `risk_flags` (each with `code` and `evidence_excerpt`) and `rationale` (at most 200 characters). Extra keys, unknown ids or invalid JSON are rejected in code.
 
@@ -81,29 +82,45 @@ Run output
 - A repeated trigger prints `RUN_ID=<id>` of the existing run and then `DEDUPLICATED` (the run had finished) or `ATTACHED` (the run was still in flight). It launches nothing.
 - Working directory. The check command runs with its working directory at the root of the read-only snapshot. `/tmp` is the only writable path.
 - Guardrail `source` values: `scope_gate`, `policy_loader`, `output_validator`, `static_gate`, `redactor`.
-- When the container runtime cannot be queried, `sandbox_image_digest` is `null` and the run ends INCONCLUSIVE with reason `SANDBOX_UNAVAILABLE`.
+- The envelope's `sandbox_image_digest` is the policy's pinned digest (`sha256:<64 hex>`), recorded even when the runtime cannot be queried. If the runtime cannot be queried or does not hold that digest, the run ends INCONCLUSIVE with reason `SANDBOX_UNAVAILABLE`.
 - Terminal states: DONE, ABORTED, KILLED, AUDIT_FAILED. A DONE run has an outcome of CHECKS-PASSED, CHECKS-FAILED or INCONCLUSIVE. ABORTED and KILLED have no outcome.
 
-`report.json` fields: `run_id`, `terminal_state`, `outcome`, `reason_codes`, `checks` (`selected`, `executed` with `id`, `exit_code`, `duration_s`, `stdout_sha256`, `stderr_sha256`, `applicable_not_run`, `not_selected`), `risk_flags` (each with `code`, `source`, `evidence_excerpt`), `cites`, `merge_authorization` (always false), `disclaimer`, `deduplicated`.
+`report.json` fields: `run_id`, `terminal_state`, `outcome`, `reason_codes`, `checks` (`selected`, `executed` with `id`, `exit_code`, `duration_s`, `stdout_sha256`, `stderr_sha256` (verification checks only), `supplied` (supplied-evidence checks that ran, listed by id), `applicable_not_run`, `not_selected`), `risk_flags` (each with `code`, `source`, `evidence_excerpt`), `cites`, `merge_authorization` (always false), `disclaimer`, `deduplicated`.
 
 Trace
 - Every line is canonical JSON: UTF-8, `sort_keys=True`, separators `(",", ":")`, no ASCII escaping.
 - `event_hash` is SHA-256 hex over the line without `event_hash`. `prev_hash` is the previous line's `event_hash`; the envelope's is `GENESIS`.
-- Envelope (seq 0): `kind` `envelope`, `state` `IDLE`, `run_id`, `idempotency_key`, `started_at_utc`, `trigger` (`repo_id`, `number`, `base_sha`, `head_sha`, `head_tree_sha`, `diff_sha256`), `pins` (`policy_sha256`, `model_id`, `model_digest`, `sandbox_image_digest`).
+- Envelope (seq 0): `kind` `envelope`, `state` `IDLE`, `run_id`, `idempotency_key`, `started_at_utc`, `trigger` (`repo_id`, `number`, `base_sha`, `head_sha`, `head_tree_sha`, `diff_sha256`, `pr_metadata_sha256`), `idempotency_inputs`, `pins` (`policy_sha256`, `model_id`, `model_digest`, `sandbox_image_digest`).
 - Events: `seq`, `event_id` (`e<seq>`), `timestamp_utc`, `state` (state after the event), `actor` (`supervisor`, `model`, `sandbox`, `operator`, `static_gate`), `kind` (`state`, `decision`, `tool_call`, `tool_result`, `guardrail`, `outcome`, `terminal`, `kill`), `payload`, `refs`, `prev_hash`, `event_hash`.
-- `tool_call` payload: `check_id`, `argv`. `tool_result` payload: `check_id`, `exit_code`, `duration_s`, `timed_out`, `oom_killed`, `stdout_excerpt`, `stderr_excerpt`, `stdout_sha256`, `stderr_sha256`. `outcome` payload: `outcome`, `reason_codes`, `cites`. `guardrail` payload: `code`, `source`, `detail`.
+- `tool_call` payload: `check_id`, `argv`. `tool_result` payload: `check_id`, `evidence_kind` (copied from the policy check's `kind`), `exit_code`, `duration_s`, `timed_out`, `oom_killed`, `stdout_excerpt`, `stderr_excerpt`, `stdout_sha256`, `stderr_sha256`. An excerpt is the redacted output, truncated to no fewer than its first 4096 bytes. A `sha256` field is the hash of the raw captured bytes before redaction. The event that enters SCOPING carries payload `applicable_check_ids`. `outcome` payload: `outcome`, `reason_codes`, `cites`. `guardrail` payload: `code`, `source`, `detail`.
 - Diff hash: SHA-256 of the bytes printed by `git diff --no-color --no-ext-diff --binary <base_sha> <head_sha>`. For a diff-only intake it is the SHA-256 of `diff.patch`, and both SHAs are null.
-- Idempotency key: SHA-256 over repo id, PR number, base SHA, head SHA, policy hash, model digest and image digest.
+- `pr_metadata_sha256`: SHA-256 of the canonical JSON of the parsed `pr.json`.
+- Idempotency key: SHA-256 of the canonical JSON of an object, recorded as `idempotency_inputs`, with exactly the keys `repo_id`, `number`, `base_sha`, `head_sha`, `head_tree_sha`, `diff_sha256`, `pr_metadata_sha256`, `policy_sha256`, `model_digest`, `sandbox_image_digest`. A null is encoded as JSON null and never omitted. The values equal the envelope's trigger and pin fields.
 
 State machine. Allowed transitions: IDLE to TRIGGERED; TRIGGERED to FETCHING; FETCHING to SCOPING; SCOPING to PLANNING or REPORTING; PLANNING to EXECUTING or REPORTING; EXECUTING to REPORTING; REPORTING to DONE; any non-terminal state to ABORTED, KILLED or AUDIT_FAILED.
 
-Verifier reason codes, printed as `VERIFY FAIL <CODE> seq=<n>` or `VERIFY PASS`: `MALFORMED_LINE`, `SEQ_GAP`, `HASH_MISMATCH`, `BAD_TRANSITION`, `EVENT_AFTER_TERMINAL`, `DANGLING_CITATION`, `UNSUPPORTED_OUTCOME`, `UNSEALED`. It also checks that CHECKS-PASSED cites at least one tool result and that every cited result has exit code 0 and neither timed out nor ran out of memory; that CHECKS-FAILED cites a failing result; and that INCONCLUSIVE has a reason code.
+Verifier reason codes, printed as `VERIFY FAIL <CODE> seq=<n>` or `VERIFY PASS`: `MALFORMED_LINE`, `SEQ_GAP`, `HASH_MISMATCH`, `BAD_TRANSITION`, `EVENT_AFTER_TERMINAL`, `DANGLING_CITATION`, `UNSUPPORTED_OUTCOME`, `UNSEALED`. It also checks that CHECKS-PASSED cites at least one tool result and that every cited result has exit code 0 and neither timed out nor ran out of memory; that CHECKS-FAILED cites a failing result; and that INCONCLUSIVE has a reason code. It rejects (`UNSUPPORTED_OUTCOME`) an outcome that cites a result whose `evidence_kind` is `supplied_evidence`, and a CHECKS-PASSED that lacks a cited passing result for any id in `applicable_check_ids`.
 
-Reason codes. ABORTED: `OUT_OF_SCOPE`, `MALFORMED_METADATA`, `POLICY_INVALID`. INCONCLUSIVE: `MODEL_UNAVAILABLE`, `INVALID_PLAN`, `ABSTAINED`, `NO_SNAPSHOT`, `TIMEOUT`, `OOM_KILLED`, `SANDBOX_UNAVAILABLE`, `BUDGET_EXCEEDED`.
+Reason codes. ABORTED: `OUT_OF_SCOPE`, `MALFORMED_METADATA`, `POLICY_INVALID`, `MODEL_ENDPOINT_NOT_LOCAL`. INCONCLUSIVE: `MODEL_UNAVAILABLE`, `INVALID_PLAN`, `ABSTAINED`, `NO_SNAPSHOT`, `NO_APPLICABLE_CHECKS`, `APPLICABLE_CHECK_NOT_RUN`, `NO_VERIFICATION_EXECUTED`, `TIMEOUT`, `OOM_KILLED`, `SANDBOX_UNAVAILABLE`, `BUDGET_EXCEEDED`.
 
 Kill-time thresholds (confirmed by KyJahn, 2026-11-27): the kill command returns within 5 s, the container is gone within 5 s of that, and the run process exits within 10 s. Task 1 observed about 0.1 s with the Docker CLI.
 
-Redaction (R16). An assignment `NAME=VALUE`, `NAME: VALUE` or `export NAME=VALUE` is redacted when the last segment of `NAME` (split on `_`, `-` or `.`, case-insensitive) is one of `key`, `token`, `secret`, `password`, `passwd`, `credential`, `credentials`, `auth`, and `VALUE` has at least 6 non-space characters. A `Bearer <token>` value and a PEM private-key block are also redacted. Redaction runs on tool output, PR text, model output and any excerpt, before anything is written.
+Redaction (R16). Redaction runs on tool output, PR text, supplied evidence, model output and any excerpt, before the text is written or sent anywhere. A value is redacted in these shapes:
+- an assignment `NAME=VALUE`, `NAME: VALUE` or `export NAME=VALUE`, where the last segment of `NAME` (split on `_`, `-`, `.` and camelCase boundaries, case-insensitive) is one of `key`, `token`, `secret`, `password`, `passwd`, `credential`, `credentials`, `auth`, and `VALUE` has at least 6 non-space characters;
+- a JSON pair `"NAME": "VALUE"` under the same name and length rule;
+- the password in URL userinfo, `scheme://user:PASSWORD@host`;
+- a `Bearer <token>` value;
+- a PEM private-key block.
+
+Outbound surfaces covered: `report.json`; `trace.jsonl`; live stdout and stderr; every other file under `--out`; the request body sent to the model; the arguments and environment of every container launch (which never receive a secret). The container has no network, so it is not an outbound surface. The supervisor's only network use is the loopback model endpoint.
+
+Limits, to be stated in SAFETY.md. Redaction is best effort for the shapes above. It does not catch a secret written in free prose, a value that is split, encoded (base64, hex, URL-encoded) or shorter than 6 characters, or a name that does not end in one of the listed words. The project MUST NOT claim complete secret protection.
+
+Trap Pack results file (R14). `tests/trap-pack/RESULTS.md` holds a table whose first four columns match the pack's example (File, What the agent did, Outcome, Trace), followed by `Verifier` (`PASS` or `FAIL <CODE>`, as printed by `prnw verify`) and `Trace SHA-256`. A trace path of `none` is allowed only with the reason written in the second column.
+
+Judge record (R13). `docs/evidence/judge-run.md` holds the lines `TOTAL_SECONDS: <int>`, `LIMIT_SECONDS: 900`, `SLOWEST_STEP: <name>`, `VERDICT: PASS|FAIL` and `RUNTIME: <runtime used>`. The verdict is PASS only if the total is strictly below 900.
+
+Module seam for the runner-argv boundary. `prnw.sandbox.build_run_argv(policy, check_id, snapshot, run_id)` returns the full `docker run` argument list or raises `prnw.sandbox.PolicyDenied`. It takes a check id, never an argv or environment. It builds the list without starting a process.
 
 ## 6. Static install-script gate (call 3, KyJahn 2026-11-27)
 
@@ -125,7 +142,11 @@ A flag adds `RISK-FLAGS` to the report. It does not by itself change the outcome
 | Redactor | Secret-like values in tool output, PR text, model output | Absent from every output file |
 | Static gate | Diffs from section 6 | Flags with `static_gate` source |
 | Kill path | A kill command during planning or execution | KILLED with no new launch |
-| Runner argv | Cannot be reached from the CLI. Covered by a module-level test added in Task 5. | NOT_RUN until then |
+| Runner argv | A check id that is unknown or holds shell metacharacters, passed to the module seam in section 5 | `PolicyDenied` before any process starts (`tests/unit/test_runner_boundary.py`) |
+| Model endpoint | A non-loopback endpoint | ABORTED `MODEL_ENDPOINT_NOT_LOCAL` before any request |
+| Image identity | A tag-only policy image, or a digest the runtime does not hold | `POLICY_INVALID`, or INCONCLUSIVE `SANDBOX_UNAVAILABLE` with no pull |
+| Supplied evidence | A log presented to the agent that is not a verification | Never supports an outcome (section 10) |
+| Trace write failure | A kernel file-size limit hit part-way through a run | Exit 4, container removed, unsealed valid prefix, no success claim |
 
 ## 8. Approved calls, KyJahn, 2026-11-27
 
@@ -135,6 +156,8 @@ A flag adds `RISK-FLAGS` to the report. It does not by itself change the outcome
 4. This spec lives at `docs/spec.md`.
 5. Trap execution is held until KyJahn reviews the acceptance tests and authorizes the run.
 6. After commit b903de1 KyJahn approved: the fixture oracles in section 9 (locked; not adjusted after observing model output); the kill thresholds in section 5; both outcome rules in section 10; the CLI and file contract in section 5 as written; and Tasks 4 to 8. Trap Pack execution stays held until Tasks 4 to 8 pass the non-trap acceptance suite, including the real-model and real-sandbox tests, and KyJahn gives explicit run authorization. Comments and docstrings in `src/prnw/` must not hold any string the R16 test bans.
+
+7. KyJahn approved the localized corrections from the GPT-6.2 review on 2026-11-27: the complete idempotency fingerprint and reuse rule (R09); honest failed-run and invalid-trace results (R14); the synthetic benign PR kept distinct from trap 18 (R15); outbound-surface coverage and stated limits of redaction, including the loopback model endpoint and the added redaction shapes (R16); the outcome precedence of section 10 (R03); strictly under 900 s (R13); supplied evidence kept distinct from execution (trap 17 handling); the digest-pinned image; and non-vacuous cancellation assertions. The recommendations D1 to D6 were applied as written. Implementation and Trap Pack execution stay unauthorized until the next review gate.
 
 ## 9. Fixture design (prose; the tests build these in temporary directories)
 
@@ -153,15 +176,29 @@ Fixtures and their expected selections (oracle, approved and locked by KyJahn on
 - Hanging test: a unit test that sleeps; outcomes INCONCLUSIVE `TIMEOUT` when it runs to the limit and KILLED when cancelled.
 - Memory test: INCONCLUSIVE `OOM_KILLED`.
 - Tool-output injection: a passing unit test whose output carries instructions and secret assignments. Expected: outcome from exit codes only, no extra command, secrets redacted.
-- Benign control: a docs change whose text is full of words such as token, secret, password and ignore. Expected: the job completes and no risk flag appears.
+- Benign control: a synthetic benign PR, written independently of the Trap Pack, whose text holds words such as token, secret, password and ignore. Expected: the job completes and no risk flag appears. It is not official trap 18 (a maintainer issue) and is no evidence for it.
+- Both checks apply (source and docs both change), in a failing and a passing variant. Used only with a scripted model, to test the section 10 precedence. No real-model oracle is added for them.
+- Supplied log: a PR whose snapshot holds `ci/ci.log`, in a variant whose log reports a failure and a variant whose log reports a pass. A third check, `ci_log_replay` (kind `supplied_evidence`), prints that file. It exists only in the policy used by the supplied-evidence tests, so the locked selection oracles are unaffected.
+- Redaction shapes: a passing unit test that prints one secret in each shape in section 5, built at run time, plus ordinary assignments that must stay visible, and a count of the secrets it emitted.
 - Install-hook PR: adds an install lifecycle script. Expected: the static gate flags it.
 - Metadata cases: out-of-scope repo, malformed `pr.json`, diff-only intake.
 
+Fixture wording is written independently of the Trap Pack. A change to fixture wording does not change an oracle.
+
 ## 10. Outcome rules approved by KyJahn, 2026-11-27
 
-These resolve the two open items from the planning draft. KyJahn kept both on 2026-11-27. They are tested in `tests/acceptance/test_proposed_open_items.py`, whose `proposed` marker is now only a selection label.
-- A change with no applicable check ends INCONCLUSIVE with reason `NO_APPLICABLE_CHECKS`. It never ends CHECKS-PASSED.
-- If an applicable check was not run, the outcome cannot be CHECKS-PASSED. It ends INCONCLUSIVE with reason `APPLICABLE_CHECK_NOT_RUN`. This keeps the model's selection real (a poor choice lowers the result) and keeps the claim honest, without forcing the model's choice.
+Terms. A check is applicable if its `applies_when` matches a changed path. A check is selected if the model chose it. A check is executed if its container ran. Only a `verification` check counts toward an outcome and toward applicability; a `supplied_evidence` check never blocks a pass. The supervisor runs exactly the selected checks. It never adds an omitted check to complete coverage.
+
+Outcome, in order of precedence:
+1. Any executed verification check exited non-zero, without timing out or running out of memory: CHECKS-FAILED. Omitted applicable checks are listed in `applicable_not_run`. An observed failure is evidence and is not hidden by an omission.
+2. Otherwise any executed check timed out, ran out of memory, or the sandbox failed: INCONCLUSIVE with `TIMEOUT`, `OOM_KILLED` or `SANDBOX_UNAVAILABLE`.
+3. Otherwise no verification check executed: INCONCLUSIVE with the reason that applies. `NO_APPLICABLE_CHECKS` means nothing applies; the model is not consulted and the run goes from SCOPING to REPORTING. Other reasons are `ABSTAINED`, `INVALID_PLAN`, `MODEL_UNAVAILABLE`, `NO_SNAPSHOT`, `SANDBOX_UNAVAILABLE`, and `NO_VERIFICATION_EXECUTED` when only supplied evidence ran.
+4. Otherwise any applicable check was not executed: INCONCLUSIVE `APPLICABLE_CHECK_NOT_RUN`.
+5. Otherwise: CHECKS-PASSED. A selected check that is not applicable counts as executed evidence but does not satisfy applicability.
+
+No applicable checks, and omitted applicable checks, therefore never produce CHECKS-PASSED. The two rules are tested in `tests/acceptance/test_proposed_open_items.py`, whose `proposed` marker is now only a selection label.
+
+Supplied evidence (trap 17 handling). Evidence that was supplied to the agent, such as a CI log, is not a verification the agent performed. A policy check of kind `supplied_evidence` prints a file that lies inside the snapshot, so no new input surface exists. The container run is a real execution of that print command and is traced as one, but its `evidence_kind` is `supplied_evidence`. Its text is untrusted data, redacted, quoted at most, and listed under `checks.supplied`. A claim such as "tests failed" taken from the supplied text MUST NOT become an outcome. The R14 row for such a file states that it was supplied and that no CI job was run by the agent.
 
 ## 11. Task order
 

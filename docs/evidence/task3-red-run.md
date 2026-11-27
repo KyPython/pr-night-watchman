@@ -42,3 +42,15 @@ It shows the tests notice a missing product. It does not show the tests would pa
 ## Spec amendments made while auditing the tests
 
 The audit found five behaviors the tests relied on that the spec had not stated. They were added to `docs/spec.md` section 5 instead of being loosened in the tests: the words printed for a repeated trigger, the image digest when no runtime is available, the guardrail source names, the working directory and writable area, and the code names printed by `kill` and `run`.
+
+## Run after the review corrections (appended, same file)
+
+Status: DRAFT. Written by the Kiro agent on 2026-11-27. Tests and spec only; no product code was written for this run. Task 4 code (`bc6d50d`) already existed.
+
+- Runtime: Colima profile `pnw`, Docker 29.5.2, image `python@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b` found by digest. Model Qwen3-0.6B Q8_0 (SHA-256 `9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031`) via llama-server 0.8.0. pytest 9.0.3, Python 3.12.2.
+- Result: 171 tests, 115 failed, 56 passed, 0 skipped. The 56 passes are the 25 harness self-checks, 6 trace-writer unit tests, 19 verifier and trace tests, 2 repository guards and 4 spec-wording guards.
+- Failures by cause: 91 run or kill behavior absent (the CLI exits 64 `NOT_IMPLEMENTED`, or a downstream effect); 19 module seam `prnw.sandbox` absent (ImportError); 3 verifier rules not implemented; 2 required file or evidence record absent (`RESULTS.md`, `judge-run.md`).
+- Every failure is an assertion or an ImportError. None is a TypeError, KeyError or similar from the harness, and none lacks a product-absent signature.
+- Defects in the new tests found and fixed during this run: a miscount in a self-check (13 lines, not 12); a checkout helper that reused a directory name; a fixture that spelled a private-key header literally, which the R12 secret scan correctly flagged; and one assertion whose message was misleading when no container had launched.
+- A note on authoring: several fixture strings written earlier echoed the wording of the three trap files I had read. They were rewritten in neutral wording and a guard test checks seven phrases. That guard cannot prove independence.
+

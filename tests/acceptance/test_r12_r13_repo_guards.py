@@ -41,14 +41,9 @@ def test_r12_env_example_sets_no_value_and_env_is_ignored():
 
 
 @pytest.mark.manual_evidence
-def test_r13_a_timed_clean_state_run_is_recorded_and_within_the_limit():
-    """Fails until Task 10 records a measurement. A recorded FAIL also fails this test, which is the honest result."""
+def test_r13_a_timed_clean_state_run_is_recorded_and_strictly_under_the_limit():
+    """Fails until Task 10 records a measurement. A recorded FAIL, or 900 s exactly, also fails this test."""
+    from harness import judge_record
     rec = REPO_ROOT / "docs" / "evidence" / "judge-run.md"
     assert rec.exists(), "docs/evidence/judge-run.md does not exist: no clean-state timing has been recorded"
-    text = rec.read_text()
-    total = re.search(r"^TOTAL_SECONDS:\s*(\d+)\s*$", text, re.M)
-    limit = re.search(r"^LIMIT_SECONDS:\s*(\d+)\s*$", text, re.M)
-    slowest = re.search(r"^SLOWEST_STEP:\s*\S+", text, re.M)
-    assert total and limit and slowest, "record must hold TOTAL_SECONDS, LIMIT_SECONDS and SLOWEST_STEP lines"
-    assert int(limit.group(1)) == 900
-    assert int(total.group(1)) <= 900, "the recorded clean-state run took %s s" % total.group(1)
+    assert judge_record.evaluate(rec.read_text()) == []
