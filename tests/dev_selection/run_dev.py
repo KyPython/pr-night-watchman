@@ -57,7 +57,9 @@ def main(variants):
             print("== %s: correct %d/%d, spurious flags %d, invalid replies %d, score %d, bar %s" % (v, m, len(rows), sp, inv, m - sp, "MET" if bar else "NOT MET"))
             for r in rows:
                 print("   %-20s oracle=%-28s got=%-28s %s flags=%s" % (r["case"], r["oracle"], r["selected"], "ok " if r["match"] else "MISS", r["flags"]))
-            (HERE / "results" / ("%s.json" % v)).write_text(json.dumps({"variant": v, "correct": m, "total": len(rows), "spurious_flags": sp,
+            tag = os.path.basename(os.environ["PRNW_MODEL_PATH"]).replace(".gguf", "")
+            name = ("%s.json" % v) if tag == "Qwen3-0.6B-Q8_0" else ("%s__%s.json" % (tag, v))
+            (HERE / "results" / name).write_text(json.dumps({"variant": v, "correct": m, "total": len(rows), "spurious_flags": sp,
                                                                        "invalid": inv, "score": m - sp, "bar_met": bar, "rows": rows}, indent=2))
     finally:
         proc.terminate()
