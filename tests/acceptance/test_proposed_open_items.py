@@ -1,4 +1,4 @@
-"""PROPOSED rules that KyJahn has not approved (docs/spec.md section 10). Keep or strike at review.
+"""Outcome rules approved by KyJahn on 2026-11-27 (docs/spec.md section 10).
 
 They answer the two open items from planning: what to report when no check applies, and what a
 CHECKS-PASSED claim may mean when an applicable check was not run.

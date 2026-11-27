@@ -1,7 +1,7 @@
 """R03 genuine, diff-dependent check selection.
 
 The expected selections are an ORACLE derived from the policy's applies_when rules (docs/spec.md
-section 9), not from any model output. They are DRAFT until KyJahn approves them. Do not change an
+section 9), not from any model output. They were approved and locked by KyJahn on 2026-11-27. Do not change an
 expectation after seeing what the model did.
 """
 import json

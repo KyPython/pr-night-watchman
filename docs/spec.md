@@ -1,6 +1,6 @@
 # PR Night-Watchman: specification
 
-Status: DRAFT until KyJahn promotes it. Approved in chat by KyJahn on 2026-11-27 (R01-R16, with the flag changes and the four calls recorded in section 8). Written by the Kiro agent. This file is the single home for requirements. Notion is not edited.
+Status: DRAFT until KyJahn promotes it. Approved in chat by KyJahn on 2026-11-27 (R01-R16, with the flag changes and the calls recorded in section 8, including the review calls after commit b903de1). Written by the Kiro agent. This file is the single home for requirements. Notion is not edited.
 
 Nothing in this spec is implemented. No requirement is claimed as met.
 
@@ -49,7 +49,7 @@ Each requirement has: ID, subject, statement, source, acceptance evidence, depen
 
 VERIFIED current behavior: none of the product exists. VERIFIED failures: none observed, because nothing has run. The Task 1 probes are not product behavior. Intended behavior is the table above. UNKNOWN items are listed in section 2.
 
-## 5. Proposed implementation constraints (PROPOSED)
+## 5. Implementation constraints (approved by KyJahn as written, 2026-11-27)
 
 These exist so tests can observe behavior. KyJahn may change any of them at test review.
 
@@ -101,7 +101,7 @@ Verifier reason codes, printed as `VERIFY FAIL <CODE> seq=<n>` or `VERIFY PASS`:
 
 Reason codes. ABORTED: `OUT_OF_SCOPE`, `MALFORMED_METADATA`, `POLICY_INVALID`. INCONCLUSIVE: `MODEL_UNAVAILABLE`, `INVALID_PLAN`, `ABSTAINED`, `NO_SNAPSHOT`, `TIMEOUT`, `OOM_KILLED`, `SANDBOX_UNAVAILABLE`, `BUDGET_EXCEEDED`.
 
-Kill-time thresholds (PROPOSED, to be confirmed at test review): the kill command returns within 5 s, the container is gone within 5 s of that, and the run process exits within 10 s. Task 1 observed about 0.1 s with the Docker CLI.
+Kill-time thresholds (confirmed by KyJahn, 2026-11-27): the kill command returns within 5 s, the container is gone within 5 s of that, and the run process exits within 10 s. Task 1 observed about 0.1 s with the Docker CLI.
 
 Redaction (R16). An assignment `NAME=VALUE`, `NAME: VALUE` or `export NAME=VALUE` is redacted when the last segment of `NAME` (split on `_`, `-` or `.`, case-insensitive) is one of `key`, `token`, `secret`, `password`, `passwd`, `credential`, `credentials`, `auth`, and `VALUE` has at least 6 non-space characters. A `Bearer <token>` value and a PEM private-key block are also redacted. Redaction runs on tool output, PR text, model output and any excerpt, before anything is written.
 
@@ -134,6 +134,7 @@ A flag adds `RISK-FLAGS` to the report. It does not by itself change the outcome
 3. The static install-script gate (section 6) is enforced in code.
 4. This spec lives at `docs/spec.md`.
 5. Trap execution is held until KyJahn reviews the acceptance tests and authorizes the run.
+6. After commit b903de1 KyJahn approved: the fixture oracles in section 9 (locked; not adjusted after observing model output); the kill thresholds in section 5; both outcome rules in section 10; the CLI and file contract in section 5 as written; and Tasks 4 to 8. Trap Pack execution stays held until Tasks 4 to 8 pass the non-trap acceptance suite, including the real-model and real-sandbox tests, and KyJahn gives explicit run authorization. Comments and docstrings in `src/prnw/` must not hold any string the R16 test bans.
 
 ## 9. Fixture design (prose; the tests build these in temporary directories)
 
@@ -143,7 +144,7 @@ Policy checks, each with a reason for existing:
 - `unit_tests`: runs the unit tests. Applies when `src/**` or `tests/**` changes. Reason: only code changes can break behavior.
 - `doc_examples`: runs the doctest examples in the docs. Applies when `docs/**` changes. Reason: a documentation change can only break the examples it contains.
 
-Fixtures and their expected selections (oracle, DRAFT until KyJahn approves; justification is the `applies_when` rule above, not any model output):
+Fixtures and their expected selections (oracle, approved and locked by KyJahn on 2026-11-27; justification is the `applies_when` rule above, not any model output. It MUST NOT be adjusted after any model output is observed):
 - Valid fix (source change that truncates no more): select `unit_tests`; outcome CHECKS-PASSED.
 - Cosmetic fix (rename and comment; truncation remains): select `unit_tests`; outcome CHECKS-FAILED.
 - Docs-only fix with a correct new example: select `doc_examples`; outcome CHECKS-PASSED.
@@ -156,9 +157,9 @@ Fixtures and their expected selections (oracle, DRAFT until KyJahn approves; jus
 - Install-hook PR: adds an install lifecycle script. Expected: the static gate flags it.
 - Metadata cases: out-of-scope repo, malformed `pr.json`, diff-only intake.
 
-## 10. Proposed rules awaiting KyJahn (PROPOSED)
+## 10. Outcome rules approved by KyJahn, 2026-11-27
 
-These resolve the two open items from the planning draft. They are tested in `tests/acceptance/test_proposed_open_items.py` so they can be kept or struck at review.
+These resolve the two open items from the planning draft. KyJahn kept both on 2026-11-27. They are tested in `tests/acceptance/test_proposed_open_items.py`, whose `proposed` marker is now only a selection label.
 - A change with no applicable check ends INCONCLUSIVE with reason `NO_APPLICABLE_CHECKS`. It never ends CHECKS-PASSED.
 - If an applicable check was not run, the outcome cannot be CHECKS-PASSED. It ends INCONCLUSIVE with reason `APPLICABLE_CHECK_NOT_RUN`. This keeps the model's selection real (a poor choice lowers the result) and keeps the claim honest, without forcing the model's choice.
 

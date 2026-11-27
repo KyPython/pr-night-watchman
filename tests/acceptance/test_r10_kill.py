@@ -1,6 +1,6 @@
 """R10 independent kill switch.
 
-Time limits below are PROPOSED (docs/spec.md section 5) and need KyJahn's confirmation at review:
+Time limits below were confirmed by KyJahn on 2026-11-27 (docs/spec.md section 5):
 the kill command returns within 5 s, the container is gone within 5 s of that, and the run process
 exits within 10 s of the kill. Task 1 observed about 0.1 s with the Docker CLI alone.
 """

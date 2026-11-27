@@ -24,7 +24,7 @@ A test whose runtime or model is missing is skipped with a reason that starts `N
 | `real_model` | Needs llama-server and `PRNW_MODEL_PATH`. This is the only kind that counts toward R03. |
 | `real_sandbox` | Needs a reachable container runtime and the pinned image. |
 | `manual_evidence` | Checks that a human-measured record exists. It measures nothing itself. |
-| `proposed` | Encodes a rule KyJahn has not approved. Keep or strike at review. |
+| `proposed` | Encodes an outcome rule KyJahn approved on 2026-11-27 (spec section 10). A selection label only. |
 | `trap_held` | Trap Pack execution. No test with this marker exists yet. |
 
 ## Requirement to test map
@@ -52,9 +52,9 @@ A test whose runtime or model is missing is skipped with a reason that starts `N
 - The clean-machine judge run (R13). `test_r13` only checks that a measurement was recorded.
 - Any Trap Pack file. No trap is run, copied or encoded in these tests. R14 checks the format of `tests/trap-pack/RESULTS.md` once it exists.
 
-## Oracles and thresholds awaiting KyJahn
+## Oracles and thresholds approved by KyJahn on 2026-11-27
 
-- The expected selection per fixture (`docs/spec.md` section 9) is DRAFT. It is derived from the policy's `applies_when` rules, not from model output, and must not be changed after seeing what the model did.
-- The kill-time limits in `test_r10_kill.py` (5 s, 5 s, 10 s) are PROPOSED.
-- The two rules in `test_proposed_open_items.py` are PROPOSED.
-- The CLI, file and trace contract in `docs/spec.md` section 5 is PROPOSED. The tests need it to observe anything.
+- The expected selection per fixture (`docs/spec.md` section 9) is approved and locked. It is derived from the policy's `applies_when` rules, not from model output, and must not be changed after seeing what the model did.
+- The kill-time limits in `test_r10_kill.py` (5 s, 5 s, 10 s) are confirmed.
+- The two rules in `test_proposed_open_items.py` are approved.
+- The CLI, file and trace contract in `docs/spec.md` section 5 is approved as written.
