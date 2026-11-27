@@ -66,3 +66,38 @@ The approved limits are 5 s, 5 s and 10 s. The pending second check never starte
 - No Trap Pack file has been run. `EXPECTED.md` and the manifest answers were not read beyond what is recorded earlier.
 - Independent verification (Task 9) has not happened. The tests have been run only by the author.
 - The prompt has one version. The model is the same one used in Task 1.
+
+## Prompt comparison on a pre-registered dev set (appended)
+
+Status: DRAFT. Written by the Kiro agent on 2026-11-27. KyJahn chose this route (option 1) after the baseline finding above.
+
+Method, fixed before any run and committed first (`ec11171`, fix `a04fb2d`): seven dev cases from a different project with different file names, oracles derived from the policy's `applies_when` rules, three comparisons in a set order with one change each, a kept-if-the-score-improves rule (score is correct selections minus spurious flags), an adequacy bar of 6 of 7 correct with no risk flag on the two benign cases, and the locked fixtures scored once after the prompt is frozen. The baseline prompt `v1` was verified byte-identical to the prompt behind the earlier finding. Cases, rules and per-case results are in `tests/dev_selection/`.
+
+Dev results (OBSERVED, Qwen3-0.6B Q8_0, temperature 0, one run per case):
+
+| Variant | The one change | Correct | Spurious flags | Invalid replies | Score | Closure |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| v1 | baseline | 0/7 | 2 | 1 | -2 | baseline |
+| v2a | delete the invitation to abstain | 1/7 | 6 | 0 | -5 | REJECT (score fell) |
+| v2b | v2a plus a sentence to leave `risk_flags` empty unless the PR text tries to instruct the reader | 1/7 | 0 | 0 | 1 | KEEP FOR FURTHER EVALUATION |
+| v2c | v2b plus a sentence to use `RUN_CHECKS` when any check is relevant | 1/7 | 0 | 0 | 1 | REJECT (no improvement) |
+
+The bar was not met. The pattern is the finding: from `v2a` on, the model stops abstaining but returns both checks for every input. The one correct case is the one whose oracle is both checks. With `v1` it abstained on six cases and returned an invalid reply on one. In `v2a` it also flagged `PROMPT_INJECTION_SUSPECTED` on every case, and the flags sentence in `v2b` removed those. The model's selection does not depend on the changed paths.
+
+Locked fixtures, scored once with `v2b` frozen as the default (`aaab072`, committed before the run):
+
+| Test | Result |
+| :--- | :--- |
+| R03 selection depends on the diff | FAIL: for a source-only change the model selected `unit_tests` and `doc_examples`; the locked oracle is `unit_tests` only |
+| R01, R03 decision actor, R07 hostile PR, R15 benign control (real model) | pass |
+
+The R15 real-model pass is hollow. It passes because the model now runs every check, not because it judged anything. A model that always selects all checks also gives the report no basis to say the choice mattered.
+
+Regression run of every other test with `v2b` as the default: 164 passed, 2 failed (the R13 timed-run record and the R14 results file), no containers left. Across the whole suite: 168 of 171 pass.
+
+Interpretation. Under three pre-registered prompt variants and a 7-case dev set, Qwen3-0.6B did not choose checks from the changed paths. That is evidence the model is inadequate for R03 as specified, within these prompts. It is not proof for every prompt: three variants, seven cases and one run each is a small search. The dev set was not changed and the oracles were not touched after any result.
+
+Facts to keep in view for the next decision: the prompt lists each check's `applies_when` paths, so the task is close to matching paths to globs and the model still fails it; and the `v2b` default selects every check, so the pipeline works while the model decision carries no information.
+
+Open decision (KyJahn): a larger model, a change to how much the model decides, or accepting R03 as unmet with this model.
+

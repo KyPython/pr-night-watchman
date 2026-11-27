@@ -51,13 +51,13 @@ A test whose runtime or model is missing is skipped with a reason that starts `N
 
 ## State after Tasks 5 to 8
 
-With a container runtime and the model present, 167 of 171 tests pass. The four failures: two real-model tests that depend on a decision about the model and prompt (R03 selection, R15 real-model), the R13 timed-run record, and the R14 results file. See `docs/evidence/task5-8-run.md`.
+With a container runtime and the model present, 168 of 171 tests pass. The three failures: the R03 real-model selection test (the model does not choose from the changed paths; see the prompt comparison), the R13 timed-run record, and the R14 results file. The R15 real-model test passes only because the current prompt makes the model select every check. See `docs/evidence/task5-8-run.md`.
 
 Environment needed to run the container tests: a reachable Docker-compatible runtime that holds the pinned image digest, and a `--out` path the runtime shares with its VM (Colima shares the home directory only, so pytest uses `--basetemp=.pytest-tmp`). Set `DOCKER_CONTEXT` if your runtime is not the default, and `PRNW_MODEL_PATH` for the real-model tests.
 
 ## What the tests do not cover yet
 
-- A pass for the real-model selection oracle has not been observed. The 0.6B model with prompt v1 abstained on all fixtures.
+- A pass for the real-model selection oracle has not been observed. With prompt v1 the 0.6B model abstained on every fixture; with the frozen v2b it selects every check regardless of the diff.
 - Trap Pack handling is tested only through synthetic stand-ins. No pack file is run, copied or encoded. The arrival path for official trap 18 is undecided.
 - The R14 results checker is exercised on synthetic files only. `RESULTS.md` does not exist yet.
 - R13 checks that a measurement was recorded and is strictly under 900 s. The 720 s internal margin is not tested.
