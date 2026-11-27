@@ -1,8 +1,9 @@
-"""Command line entry point: python -m prnw {run, kill, verify}. Only `verify` exists so far."""
+"""Command line entry point: python -m prnw {run, kill, verify}."""
 import argparse
 import sys
 
 from .verify import verify_file
+from . import supervisor
 
 EXIT_USAGE = 64
 
@@ -13,13 +14,6 @@ def _verify(args) -> int:
     return 0 if verdict.ok else 1
 
 
-def _not_built(name):
-    def run(_args) -> int:
-        print("NOT_IMPLEMENTED: `%s` is not built yet." % name, file=sys.stderr)
-        return EXIT_USAGE
-    return run
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="prnw", description="PR Night-Watchman")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -28,12 +22,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--pr", required=True)
     run.add_argument("--policy", required=True)
     run.add_argument("--out", required=True)
-    run.set_defaults(func=_not_built("run"))
+    run.set_defaults(func=supervisor.run_command)
 
     kill = sub.add_parser("kill", help="cancel a run in flight")
     kill.add_argument("--out", required=True)
     kill.add_argument("run_id")
-    kill.set_defaults(func=_not_built("kill"))
+    kill.set_defaults(func=supervisor.kill_command)
 
     verify = sub.add_parser("verify", help="check a trace file offline")
     verify.add_argument("trace")

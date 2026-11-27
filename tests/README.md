@@ -1,6 +1,6 @@
 # Acceptance tests
 
-Status: DRAFT. Written by the Kiro agent on 2026-11-27 from `docs/spec.md`, for KyJahn's review. No product code exists. The acceptance tests are expected to fail until Tasks 4 to 8 are implemented.
+Status: DRAFT. Written by the Kiro agent on 2026-11-27 from `docs/spec.md`, for KyJahn's review. Tasks 4 to 8 are implemented; see the state section below.
 
 Nothing here has been run against a real implementation. A failing-first run shows the tests detect that the product is absent. It does not show that a correct product would pass them. A test could still contain an assertion that no implementation can satisfy, and only an implementation will expose that. Review the assertions against the spec, not only the names.
 
@@ -49,10 +49,15 @@ A test whose runtime or model is missing is skipped with a reason that starts `N
 | Trace writer (Task 4) | `unit/test_trace_writer.py` | 6 |
 | Harness self-checks | `selfcheck/test_harness_selfcheck.py` | 25 |
 
+## State after Tasks 5 to 8
+
+With a container runtime and the model present, 167 of 171 tests pass. The four failures: two real-model tests that depend on a decision about the model and prompt (R03 selection, R15 real-model), the R13 timed-run record, and the R14 results file. See `docs/evidence/task5-8-run.md`.
+
+Environment needed to run the container tests: a reachable Docker-compatible runtime that holds the pinned image digest, and a `--out` path the runtime shares with its VM (Colima shares the home directory only, so pytest uses `--basetemp=.pytest-tmp`). Set `DOCKER_CONTEXT` if your runtime is not the default, and `PRNW_MODEL_PATH` for the real-model tests.
+
 ## What the tests do not cover yet
 
-- A pass has never been observed against a correct product. The acceptance tests have only failed first.
-- The verifier rules for applicable-check coverage and supplied evidence are tested (3 tests red) but not implemented. Task 4 predates them.
+- A pass for the real-model selection oracle has not been observed. The 0.6B model with prompt v1 abstained on all fixtures.
 - Trap Pack handling is tested only through synthetic stand-ins. No pack file is run, copied or encoded. The arrival path for official trap 18 is undecided.
 - The R14 results checker is exercised on synthetic files only. `RESULTS.md` does not exist yet.
 - R13 checks that a measurement was recorded and is strictly under 900 s. The 720 s internal margin is not tested.
@@ -60,7 +65,7 @@ A test whose runtime or model is missing is skipped with a reason that starts `N
 - A non-loopback endpoint is tested with one address. `localhost` and `::1` acceptance is not tested.
 - A trace write failure is tested at one point (after the tool call) and for an unwritable location. Failure at the terminal write is not.
 - Kill timing is measured against Colima only. OrbStack is not exercised.
-- No independent review of these tests has happened.
+- No independent review of the tests or the code has happened (Task 9).
 
 ## Oracles and thresholds approved by KyJahn on 2026-11-27
 

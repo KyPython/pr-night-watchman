@@ -190,6 +190,8 @@ class Runner:
         for k in ("DOCKER_CONTEXT", "DOCKER_HOST", "TMPDIR"):
             if k in os.environ:
                 e[k] = os.environ[k]
+        # The product runs with a temporary HOME, so point the Docker CLI at the real config that holds the contexts.
+        e["DOCKER_CONFIG"] = os.environ.get("DOCKER_CONFIG", os.path.expanduser("~/.docker"))
         e.update(extra or {})
         return e
 

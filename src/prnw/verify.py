@@ -68,6 +68,7 @@ def verify_text(text: str) -> Verdict:
     outcome_seen = ""
     cites_total = 0
     last_seq = 0
+    applicable = None
 
     for idx, raw in enumerate(lines):
         try:
@@ -109,6 +110,8 @@ def verify_text(text: str) -> Verdict:
 
         kind = obj["kind"]
         payload = obj.get("payload") or {}
+        if new_state == "SCOPING" and applicable is None and "applicable_check_ids" in payload:
+            applicable = list(payload["applicable_check_ids"] or [])
         if kind == "outcome":
             cites = payload.get("cites") or []
             for c in cites:
@@ -117,7 +120,13 @@ def verify_text(text: str) -> Verdict:
             cites_total += len(cites)
             results = [ids[c] for c in cites if ids[c].get("kind") == "tool_result"]
             outcome = payload.get("outcome")
+            if outcome in ("CHECKS-PASSED", "CHECKS-FAILED") and any((r.get("payload") or {}).get("evidence_kind") == "supplied_evidence" for r in results):
+                return Verdict(False, "UNSUPPORTED_OUTCOME", idx, "an outcome must not cite supplied evidence")
             if outcome == "CHECKS-PASSED":
+                if applicable is not None:
+                    covered = {(r.get("payload") or {}).get("check_id") for r in results if _clean_pass(r.get("payload") or {})}
+                    if any(a not in covered for a in applicable):
+                        return Verdict(False, "UNSUPPORTED_OUTCOME", idx, "CHECKS-PASSED lacks a passing result for an applicable check")
                 if not results or not all(_clean_pass(r.get("payload") or {}) for r in results):
                     return Verdict(False, "UNSUPPORTED_OUTCOME", idx, "CHECKS-PASSED needs cited results that all exited 0 without timeout or OOM")
             elif outcome == "CHECKS-FAILED":
