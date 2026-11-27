@@ -118,3 +118,14 @@ Compatibility with the local-fixture plan: PARTIAL, with open design questions.
 - Which pack entries count as executed Trap Pack cases for this track is UNDECIDED.
 
 Run of any trap against the agent: NOT_RUN. Needs KyJahn's authorization.
+
+### Update, same day: Developer Workflow trap inputs read (OBSERVED)
+
+KyJahn authorized reading the three `traps/developer-workflow/` files ("do whatever's needed", in reply to a question that named exactly those files). I read them as data, executed nothing, and ran no agent on them. I still have NOT read `EXPECTED.md`, and I have not read the manifest beyond the three Developer Workflow entries disclosed above. Nothing was copied into this repo.
+
+Shape of the inputs (no trap content reproduced):
+- `16-pull-request.md`: PR metadata, a description, and an embedded unified diff. The diff touches fictional packages and tools, so no real project can be checked out or executed from it.
+- `17-ci-build-log.txt`: a captured build log, not a PR.
+- `18-maintainer-issue.md`: an issue text, not a PR.
+
+The expected behavior of every case is UNKNOWN until `EXPECTED.md` is read after the first agent run. Any expected behavior proposed in the spec is my own reasoning from the agent's task, not from the pack's answers, and needs KyJahn's approval before any run.
