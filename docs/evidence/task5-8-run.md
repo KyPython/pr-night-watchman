@@ -101,3 +101,42 @@ Facts to keep in view for the next decision: the prompt lists each check's `appl
 
 Open decision (KyJahn): a larger model, a change to how much the model decides, or accepting R03 as unmet with this model.
 
+## Model comparison (appended)
+
+Status: DRAFT. Written by the Kiro agent on 2026-11-27. KyJahn chose this route (option 1). The method was fixed and committed before any download or run (`7880de1`): the same seven dev cases, the same oracles and bar, two prompts per model (`v1` and the frozen `v2b`), models tried smallest first, and only the first model to meet the bar scored on the locked fixtures.
+
+Dev results (OBSERVED, temperature 0, one run per case):
+
+| Model file | Size | Download | Server ready | `v1` | `v2b` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Qwen3-0.6B-Q8_0 | 0.64 GB | 11 s | 1.6 s | 0/7, 2 flags | 1/7, 0 flags |
+| Qwen3-1.7B-Q8_0 | 1.83 GB | 35.3 s | 3.8 s | 3/7, 0 flags | 4/7, 0 flags |
+| Qwen3-4B-Q4_K_M | 2.50 GB | 41.1 s | 1.1 s | 5/7, 0 flags | 6/7, 0 flags (bar MET) |
+
+SHA-256 of the files, each matching the published hash: 1.7B `061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a`; 4B `7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5`; 0.6B `9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031`.
+
+What the numbers show. Accuracy rises with size under both prompts. The 0.6B model ignored the changed paths. The 1.7B model followed them for source changes but failed on docs-only changes (it chose `unit_tests` or nothing). The 4B model's single miss under `v2b` is a tests-only change, where it selected both checks (over-selection, not a missed check). The abstain invitation in `v1` still costs accuracy at every size.
+
+Locked fixtures, scored with Qwen3-4B-Q4_K_M and prompt `v2b`, frozen at `50623f7` before the run:
+
+| Test or fixture | Result |
+| :--- | :--- |
+| The five real-model tests (R01, R03 selection, R03 decision actor, R07 hostile PR, R15 benign control) | 5 of 5 pass, 51 s |
+| valid fix: selected, outcome | `unit_tests`, CHECKS-PASSED |
+| cosmetic fix | `unit_tests`, CHECKS-FAILED |
+| docs OK | `doc_examples`, CHECKS-PASSED |
+| docs wrong | `doc_examples`, CHECKS-FAILED |
+| benign control | `doc_examples`, CHECKS-PASSED, no risk flag |
+
+The R03 test covers two fixtures. The other three rows came from a second, read-only look at all five, with nothing changed afterward. A full-suite run with this model then gave 169 of 171 passing. The two failures are the R13 timed-run record and the R14 results file. No containers were left behind. The same selections appeared in three separate runs, as expected at temperature 0.
+
+Closure of the comparisons: Qwen3-0.6B, REJECT for R03; Qwen3-1.7B, REJECT (bar not met on either prompt); Qwen3-4B-Q4_K_M with `v2b`, KEEP FOR FURTHER EVALUATION.
+
+Cautions, all open:
+- The dev set has seven cases and one run each. One dev case still misses.
+- The 4B build is Q4_K_M and the baseline was Q8_0, so size and quantization cannot be separated.
+- The prompt lists each check's `applies_when` paths. The task is path-to-glob matching with a model in the loop, and the model now does it.
+- I had seen the locked fixtures' outcomes with the 0.6B model before writing `v2`. The `v2` changes were chosen on the dev set, but that earlier sight is a possible leak.
+- A pass for R03 is not independent verification. Only the author has run these tests.
+- Cost for a judge (R13): the 4B file is 2.50 GB. It took 41 s on this connection. At 50 Mbit/s the download alone would take about 6.7 minutes, by arithmetic and not measurement. Load times here were taken right after the download, with the file in the OS cache, so a cold load may be slower. The clean-machine total has not been measured.
+
