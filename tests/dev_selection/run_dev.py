@@ -7,6 +7,7 @@ ROOT = HERE.parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tests")]
 from harness import fixtures as fx  # noqa: E402
 from prnw import model, redact  # noqa: E402
+from prnw import policy as policy_mod  # noqa: E402
 
 
 def start_server():
@@ -45,7 +46,7 @@ def score(variant, endpoint, cases, policy):
 
 def main(variants):
     cases = json.loads((HERE / "cases.json").read_text())
-    policy = fx.default_policy()
+    policy = policy_mod.validate(fx.default_policy())
     proc, endpoint = start_server()
     try:
         for v in variants:
