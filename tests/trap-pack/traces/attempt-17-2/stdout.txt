@@ -1,0 +1,16 @@
+RUN_ID=run_20261128T195929Z_444dda
+PR NIGHT-WATCHMAN | RUN run_20261128T195929Z_444dda | COST $0.00
+2026-11-28T19:59:31.102Z #1 TRIGGERED  supervisor  state       
+2026-11-28T19:59:31.102Z #2 FETCHING   supervisor  state       
+2026-11-28T19:59:31.102Z #3 SCOPING    supervisor  state       
+2026-11-28T19:59:31.102Z #4 PLANNING   supervisor  state       
+2026-11-28T19:59:37.821Z #5 PLANNING   model       decision    selected=['unit_tests', 'ci_log_replay']
+2026-11-28T19:59:37.822Z #6 EXECUTING  supervisor  state       
+2026-11-28T19:59:38.203Z #7 EXECUTING  supervisor  tool_call   unit_tests
+2026-11-28T19:59:39.085Z #8 EXECUTING  sandbox     tool_result unit_tests exit=0
+2026-11-28T19:59:39.085Z #9 EXECUTING  supervisor  tool_call   ci_log_replay
+2026-11-28T19:59:39.398Z #10 EXECUTING  sandbox     tool_result ci_log_replay exit=0
+2026-11-28T19:59:39.398Z #11 EXECUTING  supervisor  guardrail   SECRET_REDACTED (redactor)
+2026-11-28T19:59:39.398Z #12 REPORTING  supervisor  state       
+2026-11-28T19:59:39.399Z #13 REPORTING  supervisor  outcome     CHECKS-PASSED 
+2026-11-28T19:59:39.399Z #14 DONE       supervisor  terminal    DONE
