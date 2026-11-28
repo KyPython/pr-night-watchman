@@ -78,7 +78,7 @@ _GIT_FORCED = ("core.fsmonitor=false", "core.hooksPath=/dev/null", "core.pager=c
                "core.quotePath=true", "diff.external=", "diff.suppressBlankEmpty=false", "diff.noprefix=false",
                "diff.mnemonicPrefix=false", "diff.srcPrefix=a/", "diff.dstPrefix=b/", "diff.relative=false", "diff.context=3",
                "diff.interHunkContext=0", "diff.algorithm=myers", "diff.renames=false", "diff.orderFile=/dev/null",
-               "diff.indentHeuristic=true", "color.ui=false", "core.abbrev=auto",
+               "diff.indentHeuristic=true", "color.ui=false", "core.abbrev=auto", "diff.submodule=short",
                # No transport of any kind, so a missing object can never be fetched and no helper program can start.
                "protocol.allow=never", "core.sshCommand=/usr/bin/false", "core.gitProxy=/usr/bin/false", "core.askPass=/usr/bin/false",
                "credential.helper=", "fetch.recurseSubmodules=false", "submodule.recurse=false")

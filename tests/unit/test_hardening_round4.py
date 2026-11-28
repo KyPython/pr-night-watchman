@@ -311,7 +311,8 @@ def test_r4_3_a_kill_ends_a_run_whose_docker_run_client_hangs(runner, policy, ma
 # ---------- audit 4: the kill command's own bounds add up to less than 5 s ----------
 
 def test_audit4_the_kill_command_returns_within_5_s_when_the_lock_is_slow_and_the_runtime_hangs(tmp_path, monkeypatch):
-    from prnw import supervisor
+    from prnw import sandbox, supervisor
+    monkeypatch.setattr(sandbox, "LABEL_TIMEOUT_S", sandbox.LABEL_TIMEOUT_S)  # restored after the test
     bindir = tmp_path / "hangbin"
     bindir.mkdir()
     (bindir / "docker").write_text("#!/bin/sh\nexec sleep 30\n")
@@ -328,3 +329,64 @@ def test_audit4_the_kill_command_returns_within_5_s_when_the_lock_is_slow_and_th
     took = time.monotonic() - t
     assert took < 5, "the kill command took %.1f s" % took
     assert rc in (0, 1)
+
+
+# ---------- R5-1: a kill during a check's own timeout cleanup, with a hung runtime ----------
+
+@pytest.mark.real_sandbox
+def test_r5_1_a_kill_during_timeout_cleanup_ends_the_run_within_10_s(runner, policy, make_stub, tmp_path):
+    pr = fx.build_pr(runner.tmp, "valid_fix")
+    ref = runner.stub_ref(make_stub([plan(["unit_tests"])]))
+    mark = tmp_path / "run.mark"
+    bindir = tmp_path / "hangbin"
+    bindir.mkdir()
+    (bindir / "docker").write_text('#!/bin/sh\ncase "$1" in\n  run) echo $$ > "%s"; exec sleep 120;;\n  rm|ps|inspect) exec sleep 120;;\nesac\n'
+                                   'exec "%s" "$@"\n' % (mark, REAL_DOCKER))
+    (bindir / "docker").chmod(0o755)
+    path = os.pathsep.join([str(bindir), runner.env(ref)["PATH"]])
+    live = runner.start(pr.path, policy(step_timeout_s=2), ref, extra_env={"PATH": path})
+    rid = live.run_id
+    _wait_for(mark, 60, "the supervisor never started the container client")
+    time.sleep(2.6)  # the check's own timeout has fired and its cleanup is waiting on the hung runtime
+    t_kill = time.time()
+    (runner.out / "runs" / rid / "kill.request").write_text('{"reason": "test"}')
+    res = live.finish(timeout=30)
+    took = time.time() - t_kill
+    assert res.returncode == 3, (res.returncode, res.stdout[-400:])
+    assert took < 10, "the killed run exited %.1f s after the request" % took
+
+
+# ---------- R5-2: a grandchild that keeps the pipes open ----------
+
+def test_r5_2_a_grandchild_holding_the_pipes_does_not_hold_the_call():
+    from prnw import proc
+    t = time.monotonic()
+    r = proc.run(["sh", "-c", "sleep 30 & echo done"], timeout=20, cancellable=False)
+    assert time.monotonic() - t < 4, "the call waited for a grandchild that kept the output pipes open"
+    assert r.stdout.strip() == b"done"
+
+
+# ---------- R5-4: the submodule diff format is fixed ----------
+
+def _gitlink_pr(tmp_path):
+    from test_hardening_round2 import _tree_pr
+    root = _tree_pr(tmp_path, [(b"100644", b"src/a.py", b"x = 1\n")])
+    repo = root / "repo"
+    env = dict(os.environ, **fx.GIT_ENV)
+    g = lambda *a, **k: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, env=env, check=True, **k)  # noqa: E731
+    for digit, branch in ((b"1", "main"), (b"2", "pr")):
+        tree = g("rev-parse", branch + "^{tree}").stdout.decode().strip()
+        listing = g("ls-tree", tree).stdout + b"160000 commit " + digit * 40 + b"\tvendor\n"
+        new_tree = g("mktree", input=listing).stdout.decode().strip()
+        head = g("commit-tree", new_tree, "-p", branch, "-m", "gitlink").stdout.decode().strip()
+        g("update-ref", "refs/heads/" + branch, head)
+    return root
+
+
+@pytest.mark.parametrize("fmt", ["log", "diff"])
+def test_r5_4_diff_submodule_in_the_repository_cannot_change_the_diff_hash(tmp_path, fmt):
+    root = _gitlink_pr(tmp_path)
+    before = _fetch(root)
+    assert "vendor" in before.changed_paths
+    fx.git(root / "repo", "config", "diff.submodule", fmt)
+    assert _fetch(root).diff_sha256 == before.diff_sha256, "a repository setting changed the diff bytes of a submodule change"

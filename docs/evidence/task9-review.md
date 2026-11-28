@@ -167,3 +167,28 @@ A second model review session, asked to re-review `f0f8e97..15ae4f4`, returned w
 ## Test state after the audit corrections (OBSERVED)
 
 Qwen3-4B-Q4_K_M (pin matches), prompt v2b, OrbStack. Two full runs: each 327 tests, 325 passed, 2 failed (R13 timed-run record, R14 results file), 0 skipped. Logs: `/Users/ky/pnw-task1/r4c_real1.log`, `r4c_real2.log`. No containers or stall processes left. No Trap Pack file opened, read or run.
+
+
+## Round 5 review: model session (OBSERVED)
+
+On a retry, a fresh `semantic_reviewer` session (a model session, not human review) reviewed `f0f8e97..76b9a11`. Report: `/Users/ky/pnw-task1/review-semantic-5.md`, probes in `/Users/ky/pnw-task1/probes5/`. Verdict: APPROVE for R4-1 to R4-4 and the kill budget. It measured R4-1 at 5.8 s for 20,000 files (60 s timeout before), R4-3 at 2.5 to 3.6 s (10.1 s before), and the kill command at 4.07 s worst over 9 trials (5.07 s before). It confirmed the new tests fail on `f0f8e97` source, and that no test was deleted, skipped or loosened. It found no critical or high finding.
+
+| ID | Finding | Status | Regression test |
+| :--- | :--- | :--- | :--- |
+| R5-1 (medium) | A kill during a check's own timeout cleanup, with a hung runtime, ended the run 13.9 s after the request; the approved threshold is 10 s | Fixed: that cleanup uses the same bounded, group-killing path as the cancel branch and acts on a kill at once | `test_r5_1_*`: 17.7 s before the fix, under 10 s after |
+| R5-2 (low) | `proc.run` waited 10 s for a grandchild holding the pipes, ignored cancel during that wait, and left the grandchild running | Fixed: 1 s grace after the child exits, then the group is killed | `test_r5_2_*` |
+| R5-3 (low) | The spec's "about 5.5 s" did not match the measurements | Corrected to the measured range, 2.5 to 6.4 s | none |
+| R5-4 (low) | `diff.submodule=log` or `diff` changed the diff bytes of a submodule change | Fixed: `diff.submodule=short` forced | `test_r5_4_*` (fails without the setting) |
+| R5-5 (low) | `test_audit4_*` fails on the old code by only 0.06 s; `LABEL_TIMEOUT_S` leaked between in-process tests | The leak is fixed in the test. The narrow margin stays: the test may pass on faster hardware | none |
+| R5-6 (low) | `--ignore-submodules=none` was added to the frozen diff command without a listed confirmation | Listed in call 9 for KyJahn's confirmation | none |
+| R5-7 (low, INFERENCE) | A runtime that recovers after its client is killed could create a container after cleanup | Not reproduced, not fixed; stated in the spec | none |
+
+My first R5-4 test passed without the fix because the fixture had no submodule. I rewrote it with a gitlink change, and it then failed without the fix and passed with it.
+
+The R5-1, R5-2 and R5-4 fixes have not had a separate-context review.
+
+Still open for KyJahn: R3-9 to R3-12 (outside the authorized scope), R4-5 (`PRNW_WORK_DIR` not checked against `--out`), R4-6 (index-line length under a `-diff` attribute; `--full-index` would change every diff hash), R4-7 (SIGKILL leftovers), R5-7, M11, L4, N12, N13, and the keyless hash chain. The limits go into `SAFETY.md` in Task 10.
+
+## Test state after round 5 (OBSERVED)
+
+Qwen3-4B-Q4_K_M (SHA-256 `7485fe6f…34fdf5`, matches the pin), prompt v2b, OrbStack Docker 29.8.2. Two full runs: each 331 tests, 329 passed, 2 failed (R13 timed-run record, R14 results file), 0 skipped. Logs: `/Users/ky/pnw-task1/r5_real1.log`, `r5_real2.log`. No containers or stall processes left. No Trap Pack file opened, read or run.

@@ -163,11 +163,15 @@ def run_check(argv, name, timeout_s, cap_bytes, cancel):
                 raise Cancelled()
             if time.monotonic() - t0 > timeout_s:
                 timed_out = True
-                remove_container(name)
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+                # Bounded like the cancel branch, and a kill that lands during this cleanup is acted on at once.
+                _quiet("docker", "rm", "-f", name, timeout=2)
+                give_up = time.monotonic() + 3
+                while proc.poll() is None and time.monotonic() < give_up and not cancel.is_set():
+                    time.sleep(0.05)
+                if proc.poll() is None:
+                    proc_mod.kill_group(proc)
+                if cancel.is_set():
+                    raise Cancelled()
                 break
             time.sleep(0.05)
         for t in readers:

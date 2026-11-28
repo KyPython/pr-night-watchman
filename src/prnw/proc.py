@@ -90,6 +90,13 @@ def run(cmd, *, env=None, input=None, timeout=30, cancellable=True):
         except subprocess.TimeoutExpired:
             continue
         break
+    # The child has exited. A process it left behind may still hold the pipes open; give the output 1 s to finish, then
+    # end the whole group so nothing it started outlives the call.
+    end = time.monotonic() + 1.0
     for t in threads:
-        t.join(5)
+        t.join(max(0.0, end - time.monotonic()))
+    if any(t.is_alive() for t in threads):
+        kill_group(proc)
+        for t in threads:
+            t.join(2)
     return subprocess.CompletedProcess(list(cmd), proc.returncode, b"".join(out), b"".join(err))
