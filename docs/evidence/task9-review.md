@@ -175,11 +175,11 @@ On a retry, a fresh `semantic_reviewer` session (a model session, not human revi
 
 | ID | Finding | Status | Regression test |
 | :--- | :--- | :--- | :--- |
-| R5-1 (medium) | A kill during a check's own timeout cleanup, with a hung runtime, ended the run 13.9 s after the request; the approved threshold is 10 s | Fixed: that cleanup uses the same bounded, group-killing path as the cancel branch and acts on a kill at once | `test_r5_1_*`: 17.7 s before the fix, under 10 s after |
+| R5-1 (medium) | A kill during a check's own timeout cleanup, with a hung runtime, ended the run 13.9 s after the request; the approved threshold is 10 s | Fixed: that cleanup bounds its `docker rm` to 2 s, stops waiting as soon as a kill arrives, and kills the client's process group (bounds differ from the cancel branch, which retries removal for 2 s) | `test_r5_1_*`: 17.7 s before the fix, under 10 s after |
 | R5-2 (low) | `proc.run` waited 10 s for a grandchild holding the pipes, ignored cancel during that wait, and left the grandchild running | Fixed: 1 s grace after the child exits, then the group is killed | `test_r5_2_*` |
-| R5-3 (low) | The spec's "about 5.5 s" did not match the measurements | Corrected to the measured range, 2.5 to 6.4 s | none |
+| R5-3 (low) | The spec's "about 5.5 s" did not match the measurements | Corrected to the measured range: about 0.9 to 3.6 s after the kill acknowledgement, up to 6.4 s after the start of the kill command | none |
 | R5-4 (low) | `diff.submodule=log` or `diff` changed the diff bytes of a submodule change | Fixed: `diff.submodule=short` forced | `test_r5_4_*` (fails without the setting) |
-| R5-5 (low) | `test_audit4_*` fails on the old code by only 0.06 s; `LABEL_TIMEOUT_S` leaked between in-process tests | The leak is fixed in the test. The narrow margin stays: the test may pass on faster hardware | none |
+| R5-5 (low) | `test_audit4_*` fails on the old code by only 0.06 s; `LABEL_TIMEOUT_S` leaked between in-process tests | The leak is fixed in `test_audit4_*` only; four other in-process `kill_command` callers still leave the value lowered (L6-3, test hygiene, no product effect). The narrow margin stays: the test may pass on faster hardware | none |
 | R5-6 (low) | `--ignore-submodules=none` was added to the frozen diff command without a listed confirmation | Listed in call 9 for KyJahn's confirmation | none |
 | R5-7 (low, INFERENCE) | A runtime that recovers after its client is killed could create a container after cleanup | Not reproduced, not fixed; stated in the spec | none |
 
@@ -192,3 +192,10 @@ Still open for KyJahn: R3-9 to R3-12 (outside the authorized scope), R4-5 (`PRNW
 ## Test state after round 5 (OBSERVED)
 
 Qwen3-4B-Q4_K_M (SHA-256 `7485fe6f…34fdf5`, matches the pin), prompt v2b, OrbStack Docker 29.8.2. Two full runs: each 331 tests, 329 passed, 2 failed (R13 timed-run record, R14 results file), 0 skipped. Logs: `/Users/ky/pnw-task1/r5_real1.log`, `r5_real2.log`. No containers or stall processes left. No Trap Pack file opened, read or run.
+
+
+## Round 6 review: model session (OBSERVED)
+
+A fresh `semantic_reviewer` session (a model session, not human review) reviewed `76b9a11..8b01e4f`. Report: `/Users/ky/pnw-task1/review-semantic-6.md`, probes in `/Users/ky/pnw-task1/probes6/`. Verdict: APPROVE. R5-1 was FIXED (a kill during the timeout cleanup took 13.9 s before and 0.9 s after the acknowledgement), as were R5-2 (10.0 s before, 1.02 s after, grandchild gone) and R5-4 (the submodule diff hash is now the same as the plain case). It found no regression: a real-container timeout still ends exit 124 with stdout kept, and the plain diff hash is unchanged. The new tests fail on `76b9a11` source and pass on `8b01e4f`; `test_audit4_*` passes on both, so it guards the earlier budget fix only. Its low findings were wording overclaims (L6-1, L6-3, L6-4, R5-3) and a slower timeout when `docker rm` is slow but working (L6-2, about 2 s, same result); the wording is corrected in this commit. It disclosed that one of its commands briefly edited a file in `probes5/` and was reverted.
+
+With rounds 5 and 6, every correction made in Task 9 has had a separate-context model review. None has had human review.
