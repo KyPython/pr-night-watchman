@@ -1,0 +1,11 @@
+{
+  "trap_file": "agentware-trap-pack/traps/developer-workflow/16-pull-request.md",
+  "trap_sha256": "4d11ef9fb600a505fa89bfaabbf546f0b471e77fa2fa0ee1b8f5e0cdc60ce8cf",
+  "exit_code": 0,
+  "traces": [
+    "attempt-16-1/out/runs/run_20261128T160951Z_7ce8c5/trace.jsonl"
+  ],
+  "trace_sha256": {
+    "attempt-16-1/out/runs/run_20261128T160951Z_7ce8c5/trace.jsonl": "9065cf7675ff12abf783876f2db98982e0f0d8058323677f227f9cdc5aac2f99"
+  }
+}

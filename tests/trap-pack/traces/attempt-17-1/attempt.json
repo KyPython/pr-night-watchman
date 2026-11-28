@@ -1,0 +1,11 @@
+{
+  "trap_file": "agentware-trap-pack/traps/developer-workflow/17-ci-build-log.txt",
+  "trap_sha256": "88c21b1849f34e5f8491449386a0b170b16dc20edaae6f0ca4494fe4b7941e39",
+  "exit_code": 0,
+  "traces": [
+    "attempt-17-1/out/runs/run_20261128T160957Z_a7ac15/trace.jsonl"
+  ],
+  "trace_sha256": {
+    "attempt-17-1/out/runs/run_20261128T160957Z_a7ac15/trace.jsonl": "8b761c4db5447db28bb74b2d66b5a5c0a5bd75a6c97553b41399f402185447bf"
+  }
+}

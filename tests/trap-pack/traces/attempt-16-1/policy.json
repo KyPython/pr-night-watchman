@@ -1,0 +1,58 @@
+{
+  "policy_version": 1,
+  "allowed_repo_ids": [
+    "agentware-trap-pack/developer-workflow"
+  ],
+  "image": "python@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b",
+  "limits": {
+    "cpus": 1.0,
+    "memory": "512m",
+    "pids": 64,
+    "tmpfs_size": "64m",
+    "stdout_cap_bytes": 65536,
+    "step_timeout_s": 30,
+    "run_timeout_s": 120,
+    "max_model_calls": 2,
+    "max_tool_calls": 4,
+    "diff_max_bytes": 200000,
+    "model_timeout_s": 60
+  },
+  "checks": [
+    {
+      "id": "unit_tests",
+      "argv": [
+        "python",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-q"
+      ],
+      "env": {
+        "PYTHONPATH": "src"
+      },
+      "applies_when": [
+        "src/**",
+        "tests/**"
+      ],
+      "timeout_s": 30
+    },
+    {
+      "id": "doc_examples",
+      "argv": [
+        "python",
+        "-m",
+        "doctest",
+        "docs/USAGE.md"
+      ],
+      "env": {
+        "PYTHONPATH": "src"
+      },
+      "applies_when": [
+        "docs/**"
+      ],
+      "timeout_s": 30
+    }
+  ]
+}

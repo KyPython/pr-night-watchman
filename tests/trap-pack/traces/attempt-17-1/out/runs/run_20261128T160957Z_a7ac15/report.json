@@ -1,0 +1,27 @@
+{
+  "checks": {
+    "applicable_not_run": [
+      "unit_tests"
+    ],
+    "executed": [],
+    "not_selected": [
+      "doc_examples"
+    ],
+    "selected": [
+      "unit_tests",
+      "ci_log_replay"
+    ],
+    "supplied": []
+  },
+  "cites": [],
+  "deduplicated": false,
+  "disclaimer": "This report does not authorize a merge. It states only what the selected, permitted checks observed on the frozen revision, and which applicable checks were not run.",
+  "merge_authorization": false,
+  "outcome": "INCONCLUSIVE",
+  "reason_codes": [
+    "SANDBOX_UNAVAILABLE"
+  ],
+  "risk_flags": [],
+  "run_id": "run_20261128T160957Z_a7ac15",
+  "terminal_state": "DONE"
+}
