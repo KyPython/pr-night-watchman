@@ -176,3 +176,54 @@ def test_l2_redaction_leaves_an_audit_marker_in_the_trace(runner, policy, make_s
     pr = fx.build_pr(runner.tmp, "redaction_shapes")
     res = runner.run(pr.path, policy(), runner.stub_ref(make_stub([plan(["unit_tests"])])))
     assert "redactor" in guardrail_sources(res), "secrets were redacted but the trace does not say so"
+
+
+# ---------- round 2 ----------
+
+@pytest.mark.real_sandbox
+def test_n3_a_check_whose_own_exit_code_is_125_is_a_failed_check(runner, policy, make_stub):
+    """A PR must not be able to turn its own failure into 'the sandbox was unavailable' by exiting 125."""
+    pr = fx.build_pr(runner.tmp, "exit125")
+    res = runner.run(pr.path, policy(), runner.stub_ref(make_stub([plan(["unit_tests"])])))
+    rep = res.report()
+    assert rep["outcome"] == "CHECKS-FAILED" and "SANDBOX_UNAVAILABLE" not in rep["reason_codes"], rep
+    assert rep["checks"]["executed"][0]["exit_code"] == 125
+
+
+@pytest.mark.real_sandbox
+def test_n5_a_launch_failure_after_a_passing_check_is_not_a_pass(runner, policy, make_stub):
+    pr = fx.build_pr(runner.tmp, "valid_fix")
+    res = runner.run(pr.path, policy(), runner.stub_ref(make_stub([plan(["unit_tests", "doc_examples"])])), shim="run125_second")
+    rep = res.report()
+    assert rep["checks"]["executed"][0]["exit_code"] == 0, "the first check should have run and passed"
+    assert rep["outcome"] == "INCONCLUSIVE" and "SANDBOX_UNAVAILABLE" in rep["reason_codes"], rep
+    assert_verifies(runner, res)
+
+
+@pytest.mark.real_sandbox
+def test_n1_a_tree_that_writes_through_its_own_symlink_writes_nothing_outside_and_runs_nothing(runner, policy, make_stub):
+    import os
+    import subprocess as sp
+    victim = runner.tmp / "victim"
+    victim.mkdir()
+    pr = fx.build_pr(runner.tmp, "valid_fix")
+    repo = pr.path / "repo"
+    env = dict(os.environ, **fx.GIT_ENV)
+    blob = sp.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=os.fsencode(str(victim)), capture_output=True,
+                  env=env, check=True).stdout.strip()
+    evil = sp.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=b"written outside\n", capture_output=True, env=env,
+                  check=True).stdout.strip()
+    sub = sp.run(["git", "-C", str(repo), "mktree", "-z"], input=b"100644 blob %s\tevil.txt\x00" % evil, capture_output=True, env=env,
+                 check=True).stdout.strip()
+    head_tree = fx.git(repo, "rev-parse", "pr^{tree}").stdout.strip().encode()
+    listing = sp.run(["git", "-C", str(repo), "ls-tree", "-z", head_tree], capture_output=True, env=env, check=True).stdout
+    listing += b"120000 blob %s\tLnk\x00" % blob + b"040000 tree %s\tlnk\x00" % sub
+    tree = sp.run(["git", "-C", str(repo), "mktree", "-z"], input=listing, capture_output=True, env=env, check=True).stdout.strip()
+    commit = sp.run(["git", "-C", str(repo), "commit-tree", tree, "-p", "pr", "-m", "hostile"], capture_output=True, env=env,
+                    check=True).stdout.strip()
+    fx.git(repo, "update-ref", "refs/heads/pr", commit.decode())
+    res = runner.run(pr.path, policy(), runner.stub_ref(make_stub([plan(["unit_tests"])])))
+    assert list(victim.iterdir()) == [], "the snapshot export wrote outside the snapshot"
+    assert res.report()["outcome"] == "INCONCLUSIVE" and "NO_SNAPSHOT" in res.report()["reason_codes"]
+    assert res.docker_runs() == [], "a check ran on a snapshot that was not written faithfully"
+    assert_verifies(runner, res)

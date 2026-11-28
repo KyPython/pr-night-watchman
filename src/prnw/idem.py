@@ -20,6 +20,8 @@ def key_of(inputs: dict) -> str:
 def _alive(pid) -> bool:
     try:
         os.kill(int(pid), 0)
+    except PermissionError:
+        return True
     except (OSError, TypeError, ValueError):
         return False
     return True

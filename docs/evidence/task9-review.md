@@ -1,10 +1,10 @@
 # Task 9: independent review and fixes
 
-Status: DRAFT. Written by the Kiro agent on 2026-11-27. KyJahn alone promotes status. This record describes one review and my fixes to its findings. It is not a certification: the fixes have not yet been re-reviewed.
+Status: DRAFT. Written by the Kiro agent on 2026-11-27. KyJahn alone promotes status. This record describes two review rounds, one evidence audit and my fixes. It is not a certification. The round-2 fixes have not been re-reviewed.
 
 ## The review (OBSERVED)
 
-A reviewer with a clean context (`semantic_reviewer`) read `docs/spec.md`, all of `src/prnw/` and the tests at commit `dd6ee4d`, and wrote probes under `/Users/ky/pnw-task1/probes/`. It was read-only on the repo and was told not to touch the Trap Pack, which it did not. Its report is `/Users/ky/pnw-task1/review-semantic.md`.
+A model reviewer with a clean context (`semantic_reviewer`, a separate model session, not a human) read `docs/spec.md`, all of `src/prnw/` and the tests at commit `dd6ee4d`, and wrote probes under `/Users/ky/pnw-task1/probes/`. It was read-only on the repo and was told not to touch the Trap Pack, which it did not. Its report is `/Users/ky/pnw-task1/review-semantic.md`.
 
 Verdict: REJECT. One critical finding, seven high, eleven medium and four low. Most were reproduced against the real code, not only argued from reading. The reviewer ran only the tests that need no container runtime or model, so every live-container claim in its report is unverified by it.
 
@@ -51,6 +51,39 @@ Proof the tests are not vacuous: the 65 in-process tests were run against the ol
 
 The exact diff command now includes `--no-textconv --no-renames`; `INTERNAL_ERROR` is a new ABORTED reason; the verifier rule is stricter; section 5 gained hardening rules. They are recorded as call 8 in `docs/spec.md`. No oracle, threshold or outcome rule changed.
 
-## Test state after the fixes (OBSERVED)
+## Test state after round 1 (OBSERVED, CORRECTED)
 
-Colima profile `pnw`, Docker 29.5.2, Qwen3-4B-Q4_K_M, prompt `v2b`. 255 tests in the last full run: 253 passed, 2 failed (the R13 timing record and the R14 results file, which need real evidence that does not exist). The R03 all-five test was added afterward and passed in a separate run. No containers were left behind. No Trap Pack file was run or read.
+I recorded "255 tests, 253 passed, 2 failed". That was wrong for the commit I made (`c0616ac`). The evidence audit (below) found that `tests/unit/test_hardening.py` held a literal private-key header, and the repo's own R12 secret scan fails on it once the file is tracked. My count was taken while the file was still untracked. The correct state of `c0616ac` was 256 tests, 253 passed, 3 failed.
+
+
+## Evidence audit (OBSERVED)
+
+A separate model session with a shell (`general-task-execution`) checked nine of my claims against git history and its own test runs, read-only on the repo. Its report is `/Users/ky/pnw-task1/audit-evidence.md`. Verdict: CLAIMS HOLD WITH CORRECTIONS.
+
+Confirmed: the pre-registration order of the dev set and the model comparison; no expected selection or outcome changed since `b903de1`; the dev totals and model hashes; no Trap Pack file in any commit; the test-stage commit changed no product code; 57 of 65 in-process and 13 of 13 end-to-end regression tests fail on the old code.
+
+Contradicted: my test count (above). It also found that one hanging-test case failed once in its first full run and passed in its second and three times alone. My explanation is INFERENCE, not shown: the two reviewers ran pytest at the same time, both with the fixed `--basetemp=.pytest-tmp`, and pytest empties that folder at the start of each session. The run that failed had no report file, which is what deleting the folder mid-run would cause. The temporary folder is now per process.
+
+Other points it raised that I accept: the reviews are model sessions, not human or independent in the full sense; independence of my fixtures from the Trap Pack is asserted, not shown, because I read three trap inputs before writing them; "scored once" holds only for the run after the freeze, since I looked at the locked fixtures with earlier models and prompts; the five kill-timing trials predate the fixes; the spec held stale sections. The spec sections are corrected in this commit.
+
+## Round 2: re-review of the fixes (OBSERVED)
+
+The same agent type, new session, re-reviewed `c0616ac`, reproducing each round-1 finding and hunting for new ones. Report: `/Users/ky/pnw-task1/review-semantic-2.md`. Verdict: REJECT. Round-1 findings: 13 fixed, 7 partly fixed, 3 not fixed as I had declared, 1 unknown (needs the real model). It found that my rewrite of the snapshot writer introduced a critical defect.
+
+| ID | Finding | Status now | Regression test (fails on `c0616ac`) |
+| :--- | :--- | :--- | :--- |
+| N1 (critical) | The snapshot writer followed a symlink it had just written: a tree with a link `Lnk` to a host directory and a directory `lnk/` wrote attacker-chosen bytes outside the snapshot | Fixed: layout refused before writing; no link followed; links written last | `test_hardening_round2::test_n1_*`; `test_review_findings::test_n1_*` (old code wrote `written outside` into the victim directory) |
+| N2 | Case-variant and NFC/NFD names collapsed on macOS, so a failing test could be replaced by a passing one | Fixed: refused before writing; files on disk counted | `test_n2_*` |
+| N3 | A check that itself exited 125 was reported as a sandbox failure | Fixed: decided from the container's state | `test_n3_*` (unit and end to end) |
+| N4 | A `.git` file, a symlinked `repo/` or alternates let the supervisor read other repositories on the host | Fixed: repository shape checked; explicit `GIT_DIR` | `test_n4_*` |
+| N5 | A launch failure after a passing check was dropped and the run passed | Fixed: becomes a reason | `test_n5_*` (unit and end to end) |
+| N6 | Static gate evasion: quoted non-ASCII paths, U+2028 or form feed, repository diff settings | Fixed | `test_n6_*` |
+| N7 | A kill landing just before the outcome write was acknowledged while the run passed | Fixed: one lock for both sides | `test_n7_*` (150 races; old code failed at iteration 100) |
+| N8 | The R12 secret scan failed on my own test file | Fixed | the R12 guard itself |
+| N9 | Replace refs changed what a commit id meant | Fixed: refused; `GIT_NO_REPLACE_OBJECTS` | `test_n9_*` |
+| N10, N11, N14, N15, N17 | NUL in a link target; `.GIT` in other case; Python-style secret pairs; report failure after the terminal event exited 0; another user's live process counted as dead | Fixed | `test_n10_*`, `test_n11_*`, `test_n14_*`, `test_n15_*`, `test_n17_*` |
+| N12, N13, N16 | Over-redaction of names ending in a key word; an unterminated key block hides the rest of the text from the model; all-null key after a prelude error | Not fixed. N12 and N13 are trade-offs to state in `SAFETY.md`. N16 I could not reproduce: a prelude error sets the abort, which skips the key handshake | none |
+
+Proof the round-2 tests are not vacuous: against `c0616ac`, 21 of the 27 in-process tests fail (the 6 that pass are controls or cases the old code already handled), and all 3 new end-to-end tests fail. One end-to-end test first passed on both versions because of a bug in the test (a `\0` followed by digits was read as an octal escape, so the attack tree was malformed). I found it by inspecting the tree, fixed the test, and only then did it fail on the old code.
+
+Test state after round 2 (OBSERVED): two full runs, each 286 tests, 284 passed, 2 failed (R13 timing record, R14 results file). No containers left. No tracked file holds a private-key header. No Trap Pack file was run or read.

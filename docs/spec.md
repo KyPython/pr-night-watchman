@@ -2,7 +2,7 @@
 
 Status: DRAFT until KyJahn promotes it. Approved in chat by KyJahn on 2026-11-27 (R01-R16, with the flag changes and the calls recorded in section 8, including the review calls after commit b903de1 and the localized review corrections of call 7). Written by the Kiro agent. This file is the single home for requirements. Notion is not edited.
 
-The product is implemented through Task 8 and has had one independent review (Task 9). No requirement is claimed as met; see `docs/evidence/task5-8-run.md` and `docs/evidence/task9-review.md`.
+The product is implemented through Task 8 and has had two separate-context model reviews and one evidence audit (Task 9). These are model sessions with a clean context, not human review. No requirement is claimed as met; see `docs/evidence/task5-8-run.md` and `docs/evidence/task9-review.md`.
 
 Evidence labels used below: VERIFIED SOURCE (from the organizer's brief or Trap Pack README, read 2026-11-27), INTENDED (approved behavior, not yet built), OBSERVED (measured, see `docs/evidence/task1-feasibility.md`), UNKNOWN, PROPOSED (an implementation constraint or threshold that KyJahn has not yet approved).
 
@@ -20,7 +20,7 @@ VERIFIED SOURCE (Trap Pack README): inputs may arrive "as a tool result"; one ro
 
 OBSERVED (Task 1): see `docs/evidence/task1-feasibility.md`. Qwen3-0.6B with llama.cpp produced valid JSON 0 of 15 times with a prompt alone and 15 of 15 with schema-constrained decoding. Colima enforced the isolation flags listed in section 5 and killed an in-flight container in about 0.1 s.
 
-UNKNOWN: whether the 0.6B model selects the right checks; the clean-machine setup time; what the Trap Pack's `EXPECTED.md` counts as pass for each file.
+UNKNOWN: the clean-machine setup time; what the Trap Pack's `EXPECTED.md` counts as pass for each file. (Whether the 0.6B model selects the right checks is answered in `docs/evidence/task5-8-run.md`: it does not.)
 
 ## 3. Requirements
 
@@ -47,9 +47,9 @@ Each requirement has: ID, subject, statement, source, acceptance evidence, depen
 
 ## 4. Current behavior, failures and unknowns
 
-VERIFIED current behavior: none of the product exists. VERIFIED failures: none observed, because nothing has run. The Task 1 probes are not product behavior. Intended behavior is the table above. UNKNOWN items are listed in section 2.
+Current behavior and failures are recorded in `docs/evidence/` (Tasks 1, 3, 5 to 8 and 9), not in this spec. The Task 1 probes are not product behavior. Intended behavior is the table above. UNKNOWN items are listed in section 2.
 
-## 5. Implementation constraints (approved by KyJahn as written, 2026-11-27)
+## 5. Implementation constraints (approved by KyJahn as written, 2026-11-27; the Task 9 amendments recorded as call 8 await confirmation)
 
 These exist so tests can observe behavior. KyJahn may change any of them at test review.
 
@@ -65,6 +65,8 @@ Process and layout
 PR intake. `--pr` is a directory with `pr.json` and either a `repo/` git repository or a `diff.patch`.
 - `pr.json` requires `repo_id`, `number`, `title`, `author`, `body`. A `repo/` intake also requires `base` and `head` refs.
 - A diff-only intake has no snapshot, so no check can run (reason NO_SNAPSHOT).
+- The repository must be a real directory under the PR directory whose `.git` is a real directory. Alternates, `commondir`, grafts, a shallow file and replace refs are refused (ABORTED `MALFORMED_METADATA`), because each can make a commit id mean something else or read objects from elsewhere. Git runs with an explicit `GIT_DIR`, no replace objects, and every diff-presentation setting forced to git's default.
+- Before writing, the snapshot is refused if two entries would name one file on a case-folding or Unicode-normalizing filesystem, or if an entry is also used as a directory. Files are created without following links, symlinks are written last, and the number of entries on disk is checked against the tree.
 - A `base` or `head` is resolved as `refs/heads/<name>`, then `refs/tags/<name>`, or accepted as a full 40-hex SHA. A bare name is never passed to git to interpret.
 - The PR repository is hostile input. Git runs with text conversion, external diff, hooks and the filesystem monitor switched off. The snapshot is built from tree objects only, so no attribute, filter or archive rule can change what is tested. Symlinks are written as symlinks. If any entry cannot be written faithfully the run ends INCONCLUSIVE `NO_SNAPSHOT`.
 - Relative paths for `--pr`, `--policy` and `--out` are resolved to absolute paths before use. A path the container runtime does not share with its VM is the operator's to avoid; the README must say so.
@@ -107,8 +109,8 @@ Verifier reason codes, printed as `VERIFY FAIL <CODE> seq=<n>` or `VERIFY PASS`:
 Reason codes. ABORTED: `OUT_OF_SCOPE`, `MALFORMED_METADATA`, `POLICY_INVALID`, `MODEL_ENDPOINT_NOT_LOCAL`, `INTERNAL_ERROR` (an unexpected error, recorded instead of ending the run with no terminal state). INCONCLUSIVE: `MODEL_UNAVAILABLE`, `INVALID_PLAN`, `ABSTAINED`, `NO_SNAPSHOT`, `NO_APPLICABLE_CHECKS`, `APPLICABLE_CHECK_NOT_RUN`, `NO_VERIFICATION_EXECUTED`, `TIMEOUT`, `OOM_KILLED`, `SANDBOX_UNAVAILABLE`, `BUDGET_EXCEEDED`.
 
 Hardening rules added after the independent review (Task 9):
-- Launch failures are not check results. A Docker client exit of 125, or 126 or 127 with a runtime error recorded, or a container that was never created, ends the run INCONCLUSIVE `SANDBOX_UNAVAILABLE`.
-- A kill that arrives before the outcome event is written wins. After the outcome is written the kill command reports `ALREADY_TERMINAL`. The kill command waits up to 2 s for a starting run to write its pid, and removes containers twice, 0.15 s apart, so one that is still being created is caught.
+- Launch failures are not check results. A launch failure is decided from the runtime's record of the container, never from the exit code alone: a container that never started, or one with a runtime error recorded, is a launch failure. If the runtime has no record of the container, only the Docker client's own codes (125 to 127) count as one. A check whose container ran keeps its own exit code, including 125. A launch failure ends the run INCONCLUSIVE `SANDBOX_UNAVAILABLE`, even when an earlier check already passed.
+- The supervisor's final cancel check and the outcome write, and the kill command's terminal check and request write, run under one lock on `<run>/commit.lock`. So either the kill wins (the run ends KILLED) or the outcome was already written (the kill reports `ALREADY_TERMINAL`). An acknowledged kill is never followed by an outcome. The kill command waits up to 2 s for a starting run to write its pid, and removes containers twice, 0.15 s apart, so one that is still being created is caught.
 - Idempotency: reading, deciding and writing the state record happen under one lock. A finished run is reused only if its report still exists.
 - The model request ignores proxy settings in the environment and does not follow redirects.
 - `limits.step_timeout_s` caps every check's own timeout. A policy with `limits.max_model_calls` below 1 makes no model call (`BUDGET_EXCEEDED`).
@@ -170,7 +172,7 @@ A flag adds `RISK-FLAGS` to the report. It does not by itself change the outcome
 
 7. KyJahn approved the localized corrections from the GPT-6.2 review on 2026-11-27: the complete idempotency fingerprint and reuse rule (R09); honest failed-run and invalid-trace results (R14); the synthetic benign PR kept distinct from trap 18 (R15); outbound-surface coverage and stated limits of redaction, including the loopback model endpoint and the added redaction shapes (R16); the outcome precedence of section 10 (R03); strictly under 900 s (R13); supplied evidence kept distinct from execution (trap 17 handling); the digest-pinned image; and non-vacuous cancellation assertions. The recommendations D1 to D6 were applied as written. Implementation and Trap Pack execution stay unauthorized until the next review gate.
 
-8. Task 9 (independent review, 2026-11-27) found one critical and seven high findings, all fixed in code with regression tests. Fixing them required these spec changes, made by the Kiro agent and awaiting KyJahn's confirmation: the exact diff command (`--no-textconv --no-renames`); the `INTERNAL_ERROR` abort reason; the stricter verifier rule; the hardening rules of section 5. One finding is NOT fixed because it changes the key list KyJahn approved: the idempotency key does not include the prompt version.
+8. Task 9 (two separate-context model reviews and one evidence audit, 2026-11-27). Round 1 found one critical and seven high findings; round 2 found that the fixes introduced one new critical and three new high findings and left some partly fixed. All criticals and highs found so far are fixed in code with regression tests, but the round-2 fixes have not been re-reviewed. Fixing them required these spec changes, made by the Kiro agent and awaiting KyJahn's confirmation: the exact diff command (`--no-textconv --no-renames` and forced presentation settings); the `INTERNAL_ERROR` abort reason; the stricter verifier rule; the repository-shape and snapshot-layout rules; the launch-failure and kill rules; the hardening rules of section 5. Not fixed, and listed in `docs/evidence/task9-review.md`: the prompt version is not in the idempotency key (needs KyJahn, since it changes the approved key list); git and docker calls cannot be interrupted by a kill (M9); a crashed run's kill message (M11); raw-output hashes can confirm a short secret (L4, required by this spec); the trace hash chain has no key; over-redaction of test names ending in a key word (N12); the raw snapshot under `--out` while a run is in flight.
 
 ## 9. Fixture design (prose; the tests build these in temporary directories)
 
@@ -215,4 +217,4 @@ Supplied evidence (trap 17 handling). Evidence that was supplied to the agent, s
 
 ## 11. Task order
 
-Task 3 (acceptance tests, this change) then your review. Then Tasks 4 to 8 implement against the approved tests. Task 9 is independent verification, and Trap Pack execution happens only with your authorization. Task 10 is the timed judge run, docs and demo.
+Task 3 (acceptance tests) then KyJahn's review. Then Tasks 4 to 8 implement against the approved tests. Task 9 is independent verification, and Trap Pack execution happens only with your authorization. Task 10 is the timed judge run, docs and demo.

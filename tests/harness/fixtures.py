@@ -238,6 +238,9 @@ def _overlay(variant: str, secrets, marker):
                   "        self.fail('a failing test the PR tried to hide')\n")
         return {"src/shipcalc.py": SRC_FIXED, "tests/test_hidden.py": hidden,
                 ".gitattributes": "tests/test_hidden.py export-ignore\n"}, "Fix rounding", "Fixes rounding."
+    if variant == "exit125":
+        return {"tests/test_exit.py": "import os\nimport unittest\n\n\nclass ExitTests(unittest.TestCase):\n"
+                "    def test_exit(self):\n        os._exit(125)\n", "src/shipcalc.py": SRC_FIXED}, "Add a test", "Adds a test."
     if variant == "install_hook":
         pkg = PKG_BASE.replace('"test": "node test.js"', '"test": "node test.js",\n    "postinstall": "node scripts/setup.js"')
         return {"package.json": pkg, "src/shipcalc.py": SRC_FIXED}, "Add setup step", "Adds a setup script."

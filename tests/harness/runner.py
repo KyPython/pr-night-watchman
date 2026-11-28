@@ -32,6 +32,11 @@ mode = os.environ.get("PRNW_SHIM_MODE")
 if mode == "unavailable":
     sys.stderr.write("Cannot connect to the Docker daemon (test shim)\\n")
     sys.exit(1)
+if mode == "run125_second" and sys.argv[1:2] == ["run"]:
+    seen = sum(1 for l in open(log) if '"argv": ["run"' in l)
+    if seen >= 2:
+        sys.stderr.write("docker: Error response from daemon: test shim refuses the second run\\n")
+        sys.exit(125)
 if mode == "run125" and sys.argv[1:2] == ["run"]:
     sys.stderr.write("docker: Error response from daemon: test shim refuses to run\\n")
     sys.exit(125)

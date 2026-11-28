@@ -5,6 +5,7 @@ NOT_RUN). That is not a pass. The red-run record counts these separately.
 """
 import os
 import shutil
+from pathlib import Path
 import socket
 import subprocess
 import time
@@ -103,3 +104,14 @@ def _prerequisites(request):
         request.getfixturevalue("sandbox_ready")
     if request.node.get_closest_marker("real_model"):
         request.getfixturevalue("real_model")
+
+
+def pytest_configure(config):
+    """Keep temporary files under the repo (Colima shares only the home directory with its VM), one folder per process.
+
+    A fixed basetemp is emptied at the start of every pytest session, so two sessions sharing one would delete each
+    other's files mid-run.
+    """
+    if not config.option.basetemp:
+        base = Path(__file__).resolve().parents[1] / ".pytest-tmp" / ("p%d" % os.getpid())
+        config.option.basetemp = str(base)

@@ -9,7 +9,9 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -69,12 +71,25 @@ def read_metadata(pr_dir: Path):
     return meta, hashlib.sha256(canonical(meta)).hexdigest()
 
 
+# Settings that would change what git prints or runs. Each is forced to git's default, so a repository's own
+# configuration cannot alter the diff that is hashed or start a program.
+_GIT_FORCED = ("core.fsmonitor=false", "core.hooksPath=/dev/null", "core.pager=cat", "core.attributesFile=/dev/null",
+               "core.quotePath=true", "diff.external=", "diff.suppressBlankEmpty=false", "diff.noprefix=false",
+               "diff.mnemonicPrefix=false", "diff.srcPrefix=a/", "diff.dstPrefix=b/", "diff.relative=false", "diff.context=3",
+               "diff.interHunkContext=0", "diff.algorithm=myers", "diff.renames=false", "diff.orderFile=/dev/null",
+               "diff.indentHeuristic=true", "color.ui=false")
+
+
 def _git(repo: Path, *args, text=True, stdin=None):
+    repo = Path(repo)
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent", "GIT_CONFIG_GLOBAL": "/dev/null",
            "GIT_CONFIG_SYSTEM": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
-           "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
-    cmd = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat", "-c", "diff.external=",
-           "-c", "core.attributesFile=/dev/null", "-C", str(repo), *args]
+           "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_DIR": str(repo / ".git"), "GIT_WORK_TREE": str(repo),
+           "GIT_CEILING_DIRECTORIES": str(repo.parent), "LC_ALL": "C"}
+    cmd = ["git"]
+    for setting in _GIT_FORCED:
+        cmd += ["-c", setting]
+    cmd += ["-C", str(repo), *args]
     try:
         p = subprocess.run(cmd, capture_output=True, env=env, timeout=GIT_TIMEOUT, input=stdin)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -82,6 +97,30 @@ def _git(repo: Path, *args, text=True, stdin=None):
     if p.returncode != 0:
         raise MalformedMetadata("git %s failed: %s" % (args[0], p.stderr.decode(errors="replace").strip()[:200]))
     return p.stdout.decode().strip() if text else p.stdout
+
+
+def check_repo_shape(pr_dir: Path, repo: Path):
+    """Refuse a repository that could make git read objects or refs from outside the PR directory."""
+    pr_real = os.path.realpath(pr_dir)
+    if os.path.islink(repo) or not repo.is_dir():
+        raise MalformedMetadata("repo/ must be a real directory, not a symlink")
+    if os.path.commonpath([pr_real, os.path.realpath(repo)]) != pr_real:
+        raise MalformedMetadata("repo/ resolves outside the PR directory")
+    gitdir = repo / ".git"
+    if os.path.islink(gitdir) or not gitdir.is_dir():
+        raise MalformedMetadata("repo/.git must be a real directory (a .git file or link can point at another repository)")
+    for sub in ("objects", "refs"):
+        if os.path.islink(gitdir / sub):
+            raise MalformedMetadata("repo/.git/%s must not be a symlink" % sub)
+    for bad in ("objects/info/alternates", "objects/info/http-alternates", "commondir", "info/grafts", "shallow"):
+        if os.path.lexists(gitdir / bad):
+            raise MalformedMetadata("repo/.git/%s is not allowed: it can redirect object or history lookups" % bad)
+    replace = gitdir / "refs" / "replace"
+    if replace.exists() and any(replace.rglob("*")):
+        raise MalformedMetadata("replace refs are not allowed: they change what a commit id means")
+    packed = gitdir / "packed-refs"
+    if packed.is_file() and b" refs/replace/" in packed.read_bytes():
+        raise MalformedMetadata("replace refs are not allowed: they change what a commit id means")
 
 
 def _resolve(repo: Path, ref: str) -> str:
@@ -111,7 +150,8 @@ def _paths_from_diff(diff: bytes):
 def fetch(pr_dir: Path, meta: dict, meta_sha: str, diff_max_bytes: int) -> Intake:
     pr_dir = Path(pr_dir)
     repo = pr_dir / "repo"
-    if repo.is_dir():
+    if repo.is_dir() or os.path.islink(repo):
+        check_repo_shape(pr_dir, repo)
         base, head = _resolve(repo, meta["base"]), _resolve(repo, meta["head"])
         tree = _git(repo, "rev-parse", "--verify", head + "^{tree}")
         flags = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames")
@@ -131,15 +171,57 @@ def fetch(pr_dir: Path, meta: dict, meta_sha: str, diff_max_bytes: int) -> Intak
 
 def _safe_parts(path: bytes):
     parts = path.split(b"/")
-    if not path or path.startswith(b"/") or any(p in (b"", b".", b"..", b".git") for p in parts):
+    if not path or path.startswith(b"/") or any(p in (b"", b".", b"..") or p.lower() == b".git" for p in parts):
         raise SnapshotIncomplete("unsafe path in the tree: %r" % path[:80])
     return parts
+
+
+def _fold(part: bytes) -> str:
+    """The name as a case-insensitive, Unicode-normalizing filesystem would see it."""
+    return unicodedata.normalize("NFC", part.decode("utf-8", errors="surrogateescape")).casefold()
+
+
+def _check_layout(entries):
+    """Refuse any tree whose names would collide on disk, or where a path runs through another entry.
+
+    On a filesystem that folds case or normalizes Unicode, two different tree entries can name one file, and a
+    symlink entry can become a directory that a later entry writes through. Either would make the snapshot differ
+    from the frozen tree, or let a write escape it.
+    """
+    files, dirs = {}, set()
+    for _, _, _, path in entries:
+        parts = _safe_parts(path)
+        folded = tuple(_fold(p) for p in parts)
+        if folded in files:
+            raise SnapshotIncomplete("two tree entries name the same file on disk: %r" % path[:80])
+        files[folded] = path
+        for k in range(1, len(folded)):
+            dirs.add(folded[:k])
+    clash = dirs & set(files)
+    if clash:
+        raise SnapshotIncomplete("a tree entry is also used as a directory: %r" % files[sorted(clash)[0]][:80])
+
+
+def _make_dirs(root: bytes, parts):
+    """Create each parent directory without ever following a link."""
+    cur = root
+    for part in parts:
+        cur = os.path.join(cur, part)
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            os.mkdir(cur, 0o755)
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            raise SnapshotIncomplete("a parent of a tree entry is not a plain directory: %r" % cur[-80:])
+    return cur
 
 
 def export_snapshot(intake: Intake, dest: Path):
     """Write the frozen head tree to dest from tree objects. No attribute, filter or archive rule applies.
 
     Returns the number of entries written. Raises SnapshotIncomplete if any entry cannot be written faithfully.
+    Files are created with O_EXCL and O_NOFOLLOW, and symlinks are written last, so no write can pass through a link.
     """
     listing = _git(intake.repo_dir, "ls-tree", "-r", "-z", "--full-tree", intake.head_sha, text=False)
     entries = []
@@ -150,36 +232,46 @@ def export_snapshot(intake: Intake, dest: Path):
             entries.append((mode, typ, sha.decode(), path))
     if any(typ != b"blob" for _, typ, _, _ in entries):
         raise SnapshotIncomplete("the tree holds an entry that is not a file (for example a submodule)")
+    _check_layout(entries)
     dest = Path(dest)
     root = os.fsencode(str(dest))
     os.makedirs(root, exist_ok=True)
     os.chmod(root, 0o755)
     blobs = _git(intake.repo_dir, "cat-file", "--batch", text=False, stdin=("".join(e[2] + "\n" for e in entries)).encode())
-    pos = 0
+    pos, contents = 0, []
     for mode, _, sha, path in entries:
         nl = blobs.index(b"\n", pos)
         head = blobs[pos:nl].split(b" ")
-        if len(head) != 3 or head[0].decode() != sha:
+        if len(head) != 3 or head[0].decode() != sha or head[1] != b"blob":
             raise SnapshotIncomplete("unexpected object listing for %s" % sha)
         size = int(head[2])
-        data = blobs[nl + 1:nl + 1 + size]
+        contents.append((mode, path, blobs[nl + 1:nl + 1 + size]))
         pos = nl + 1 + size + 1
-        target = os.path.join(root, *_safe_parts(path))
+    links = []
+    for mode, path, data in contents:
+        if mode == b"120000":
+            links.append((path, data))
+            continue
+        parts = _safe_parts(path)
         try:
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            if mode == b"120000":
-                os.symlink(data, target)
-            else:
-                with open(target, "wb") as f:
-                    f.write(data)
-                os.chmod(target, 0o755 if mode == b"100755" else 0o644)
-        except OSError as exc:
-            raise SnapshotIncomplete("cannot write %r: %s" % (path[:80], exc.strerror or type(exc).__name__))
-    for r, dirs, _ in os.walk(root):
-        for d in dirs:
-            p = os.path.join(r, d)
-            if not os.path.islink(p):
-                os.chmod(p, 0o755)
+            parent = _make_dirs(root, parts[:-1])
+            fd = os.open(os.path.join(parent, parts[-1]), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o755 if mode == b"100755" else 0o644)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+        except (OSError, ValueError) as exc:
+            raise SnapshotIncomplete("cannot write %r: %s" % (path[:80], getattr(exc, "strerror", None) or type(exc).__name__))
+    for path, data in links:
+        parts = _safe_parts(path)
+        try:
+            parent = _make_dirs(root, parts[:-1])
+            os.symlink(data, os.path.join(parent, parts[-1]))
+        except (OSError, ValueError) as exc:
+            raise SnapshotIncomplete("cannot write the link %r: %s" % (path[:80], getattr(exc, "strerror", None) or type(exc).__name__))
+    # os.walk lists a link to a directory among the directories, so count links there too. It does not follow them.
+    written = sum(len(fs) + sum(os.path.islink(os.path.join(r, d)) for d in ds) for r, ds, fs in os.walk(root))
+    if written != len(entries):
+        raise SnapshotIncomplete("wrote %d entries but the tree lists %d" % (written, len(entries)))
     return len(entries)
 
 

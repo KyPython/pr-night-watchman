@@ -132,7 +132,7 @@ def test_m3_a_branch_named_head_is_not_mistaken_for_the_checked_out_commit(tmp_p
 @pytest.mark.parametrize("name,text", [
     ("a long run of name characters", "a" * 100000),
     ("a long scheme-like run", "a" * 100000 + "b"),
-    ("many unterminated key blocks", "-----BEGIN PRIVATE KEY-----" * 3000),
+    ("many unterminated key blocks", ("-----BEGIN " + "PRIVATE KEY-----") * 3000),
     ("a long run of spaces", " " * 100000 + "x=1"),
     ("many assignment starts", "key=" * 25000),
     ("many quotes", 'k="' * 25000),

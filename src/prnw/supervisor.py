@@ -4,6 +4,8 @@ The supervisor owns every side effect. The model only proposes which permitted c
 the pull request, the model and the tools is untrusted data and is redacted before it is written or sent.
 Any unexpected error ends the run in a terminal state with a reason. It never leaves a run with no ending.
 """
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -311,7 +313,8 @@ class Supervisor:
                 argv = sandbox.build_run_argv(pol, cid, str(self.snapshot), self.run_id)
             except PolicyDenied as exc:
                 self.emit("guardrail", "EXECUTING", "supervisor", {"code": "POLICY_DENIED", "source": "policy_loader", "detail": str(exc)})
-                return "INVALID_PLAN"
+                self.extra.append("INVALID_PLAN")
+                return None
             name = sandbox.container_name(self.run_id, cid)
             call = self.emit("tool_call", "EXECUTING", "supervisor", {"check_id": cid, "argv": check["argv"],
                                                                       "evidence_kind": check["kind"], "container": name})
@@ -320,11 +323,14 @@ class Supervisor:
                 res = sandbox.run_check(argv, name, limit, int(pol["limits"]["stdout_cap_bytes"]), self.cancel)
             except OSError as exc:
                 self.emit("decision", "EXECUTING", "supervisor", {"note": "the container command could not be started: %s" % type(exc).__name__})
-                return "SANDBOX_UNAVAILABLE"
+                self.extra.append("SANDBOX_UNAVAILABLE")
+                return None
             self.check()
             if res["launch_error"]:
+                # A sandbox failure ranks above a pass even when an earlier check already passed (spec section 10, rule 2).
                 self.emit("decision", "EXECUTING", "supervisor", {"note": "the container runtime could not start %s (exit %s)" % (cid, res["exit_code"])})
-                return "SANDBOX_UNAVAILABLE"
+                self.extra.append("SANDBOX_UNAVAILABLE")
+                return None
             out_red = redact.redact_text(res["stdout"].decode("utf-8", errors="replace"))
             err_red = redact.redact_text(res["stderr"].decode("utf-8", errors="replace"))
             payload = {"check_id": cid, "evidence_kind": check["kind"], "exit_code": res["exit_code"], "duration_s": res["duration_s"],
@@ -345,8 +351,11 @@ class Supervisor:
         self.check()
         self.emit("state", "REPORTING", "supervisor")
         result, reasons, cites, missing = outcome.decide(self.results, self.applicable, early, self.extra)
-        self.check()  # the last point at which a kill can still win; after the outcome is written it is too late
-        self.emit("outcome", "REPORTING", "supervisor", {"outcome": result, "reason_codes": reasons, "cites": cites})
+        # The commit point. The kill command takes the same lock, so either its request is seen here (the run is
+        # killed) or the outcome is already written when it looks (it reports ALREADY_TERMINAL). Never both.
+        with commit_lock(self.run_dir):
+            self.check()
+            self.emit("outcome", "REPORTING", "supervisor", {"outcome": result, "reason_codes": reasons, "cites": cites})
         self.emit("terminal", "DONE", "supervisor", {"terminal_state": "DONE", "reason_codes": reasons})
         self.terminal = ("DONE", result, reasons, cites, missing)
         self.write_report()
@@ -363,7 +372,16 @@ class Supervisor:
     def finish_internal_error(self, exc) -> int:
         sandbox.remove_by_label(self.run_id)
         if self.writer.sealed:
-            return EXIT.get(self.terminal[0], 2) if self.terminal else 2
+            # The trace is finished but the error may have stopped the report being written. Never exit as a
+            # success without a report on disk.
+            try:
+                self.write_report(strict=False)
+                return EXIT.get(self.terminal[0], 2) if self.terminal else 2
+            except Exception as again:  # noqa: BLE001
+                message = "AUDIT_FAILED: the report could not be written: %s" % type(again).__name__
+                self.say(message)
+                print(message, file=sys.stderr, flush=True)
+                return 4
         detail = redact.redact_text("%s: %s" % (type(exc).__name__, str(exc)))[:300]
         self.emit("guardrail", "ABORTED", "supervisor", {"code": "INTERNAL_ERROR", "source": "scope_gate", "detail": detail})
         self.emit("terminal", "ABORTED", "supervisor", {"terminal_state": "ABORTED", "reason_codes": ["INTERNAL_ERROR"]})
@@ -430,6 +448,16 @@ def run_command(args) -> int:
     return Supervisor(args).execute()
 
 
+@contextlib.contextmanager
+def commit_lock(run_dir: Path):
+    with open(Path(run_dir) / "commit.lock", "a+") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 def _terminal(run_dir: Path) -> bool:
     """True once the run has ended or its outcome is already written, so a kill can no longer win."""
     if (run_dir / "report.json").exists():
@@ -462,9 +490,6 @@ def kill_command(args) -> int:
     if not sandbox.RUN_RE.fullmatch(run_id) or not run_dir.is_dir():
         print("RUN_NOT_FOUND")
         return 5
-    if _terminal(run_dir):
-        print("ALREADY_TERMINAL")
-        return 6
     pid = _wait_pid(run_dir, 2.0)
     try:
         if pid is None:
@@ -474,7 +499,11 @@ def kill_command(args) -> int:
         print("ALREADY_TERMINAL")
         return 6
     try:
-        _write_json(run_dir / "kill.request", {"requested_at_utc": utc_now(), "reason": "operator kill command"})
+        with commit_lock(run_dir):
+            if _terminal(run_dir):
+                print("ALREADY_TERMINAL")
+                return 6
+            _write_json(run_dir / "kill.request", {"requested_at_utc": utc_now(), "reason": "operator kill command"})
     except OSError as exc:
         print("KILL_FAILED: %s" % exc)
         return 1

@@ -21,6 +21,7 @@ _PEM_END = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
 _BEARER = re.compile(r"(?i)(?<![A-Za-z0-9_])(bearer\s+)([A-Za-z0-9._~+/=\-]{6,})")
 _URL = re.compile(r"(?<![A-Za-z0-9+.\-])([A-Za-z][A-Za-z0-9+.\-]*://[^\s:/@]*:)([^\s@/]+)(@)")
 _JSON = re.compile(r'("([A-Za-z0-9_.\-]+)"\s*:\s*")((?:[^"\\\n]|\\.){6,})(")')
+_PYDICT = re.compile(r"('([A-Za-z0-9_.\-]+)'\s*:\s*')((?:[^'\\\n]|\\.){6,})(')")
 _ASSIGN = re.compile(
     r"""(?<![A-Za-z0-9_.\-])(?P<name>[A-Za-z_][A-Za-z0-9_.\-]*)(?P<sep>\s*[=:]\s*)"""
     r"""(?:"(?P<dq>(?:[^"\\\n]|\\.){6,})"|'(?P<sq>(?:[^'\\\n]|\\.){6,})'|(?P<val>[^\s"']{6,}))""")
@@ -62,6 +63,7 @@ def redact_text(text: str) -> str:
     text = _BEARER.sub(lambda m: m.group(1) + REDACTED, text)
     text = _URL.sub(lambda m: m.group(1) + REDACTED + m.group(3), text)
     text = _JSON.sub(lambda m: (m.group(1) + REDACTED + m.group(4)) if key_like(m.group(2)) else m.group(0), text)
+    text = _PYDICT.sub(lambda m: (m.group(1) + REDACTED + m.group(4)) if key_like(m.group(2)) else m.group(0), text)
 
     def assign(m):
         if not key_like(m.group("name")):

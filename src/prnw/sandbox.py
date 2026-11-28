@@ -3,6 +3,7 @@
 `build_run_argv` is the only place a container command is made. It takes a check id, never a command or an
 environment, and it starts no process. Containers start only through the `docker` command found on PATH.
 """
+import json
 import re
 import subprocess
 import threading
@@ -90,6 +91,36 @@ def remove_by_label(run_id: str) -> int:
     return len(ids)
 
 
+NEVER_STARTED = "0001-01-01T00:00:00Z"
+
+
+def inspect_state(name):
+    """The container's recorded state, or None if the runtime has no such container. Tried twice."""
+    for _ in range(2):
+        p = _quiet("docker", "inspect", "-f", "{{json .State}}", name, timeout=15)
+        if p and p.returncode == 0:
+            try:
+                return json.loads(p.stdout)
+            except ValueError:
+                return None
+        if p and "No such" in (p.stderr or ""):
+            return None
+        time.sleep(0.2)
+    return None
+
+
+def classify(code, state):
+    """Return (launch_error, oom_killed). A check's own exit code is trusted whenever its container actually ran.
+
+    A launch failure is proven only by the runtime: a container that never started, or one with a recorded error.
+    With no container at all, only the Docker client's own failure codes (125 to 127) count as a launch failure.
+    """
+    if state is None:
+        return code in (125, 126, 127), False
+    started = state.get("StartedAt") not in (None, "", NEVER_STARTED)
+    return (not started) or bool(state.get("Error")), bool(state.get("OOMKilled"))
+
+
 def _read(stream, sink, cap):
     try:
         while True:
@@ -140,14 +171,7 @@ def run_check(argv, name, timeout_s, cap_bytes, cancel):
         oom, launch_error = False, False
         code = proc.returncode if not timed_out else 124
         if not timed_out:
-            p = _quiet("docker", "inspect", "-f", "{{.State.OOMKilled}}|{{.State.Error}}", name)
-            if p and p.returncode == 0:
-                flag, _, state_error = p.stdout.strip().partition("|")
-                oom = flag == "true"
-                # 125 is the Docker client's own failure; 126 and 127 only count when the runtime reports an error.
-                launch_error = code == 125 or (code in (126, 127) and bool(state_error))
-            else:
-                launch_error = code != 0  # the container was never created
+            launch_error, oom = classify(code, inspect_state(name))
         return {"exit_code": code, "timed_out": timed_out, "oom_killed": oom, "launch_error": launch_error, "stdout": bytes(out),
                 "stderr": bytes(err), "duration_s": round(time.monotonic() - t0, 3)}
     finally:
