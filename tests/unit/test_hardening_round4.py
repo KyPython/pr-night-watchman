@@ -306,3 +306,25 @@ def test_r4_3_a_kill_ends_a_run_whose_docker_run_client_hangs(runner, policy, ma
     res = live.finish(timeout=20)
     assert res.returncode == 3 and time.time() - t_kill < 10, "the run did not end KILLED within 10 s of the kill request"
     assert _gone(pid), "the hung docker run client is still running"
+
+
+# ---------- audit 4: the kill command's own bounds add up to less than 5 s ----------
+
+def test_audit4_the_kill_command_returns_within_5_s_when_the_lock_is_slow_and_the_runtime_hangs(tmp_path, monkeypatch):
+    from prnw import supervisor
+    bindir = tmp_path / "hangbin"
+    bindir.mkdir()
+    (bindir / "docker").write_text("#!/bin/sh\nexec sleep 30\n")
+    (bindir / "docker").chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ.get("PATH", ""))
+    run_dir = tmp_path / "runs" / "run_slow"
+    run_dir.mkdir(parents=True)
+    (run_dir / "supervisor.pid").write_text(str(os.getpid()))
+    holder = open(run_dir / "commit.lock", "a+")
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    threading.Timer(2.8, lambda: (fcntl.flock(holder, fcntl.LOCK_UN), holder.close())).start()
+    t = time.monotonic()
+    rc = supervisor.kill_command(Namespace(out=str(tmp_path), run_id="run_slow"))
+    took = time.monotonic() - t
+    assert took < 5, "the kill command took %.1f s" % took
+    assert rc in (0, 1)

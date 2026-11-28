@@ -84,12 +84,15 @@ def remove_container(name: str):
     _quiet("docker", "rm", "-f", name, timeout=5)
 
 
+LABEL_TIMEOUT_S = 2.0  # per docker call in remove_by_label; the kill command lowers it to fit its own budget
+
+
 def remove_by_label(run_id: str) -> int:
-    """Remove every container carrying the run label. Returns how many were found. Each call is bounded to 2 s."""
-    p = _quiet("docker", "ps", "-aq", "--filter", "label=prnw.run_id=%s" % run_id, timeout=2)
+    """Remove every container carrying the run label. Returns how many were found. Each docker call is bounded."""
+    p = _quiet("docker", "ps", "-aq", "--filter", "label=prnw.run_id=%s" % run_id, timeout=LABEL_TIMEOUT_S)
     ids = p.stdout.split() if p and p.returncode == 0 else []
     if ids:
-        _quiet("docker", "rm", "-f", *ids, timeout=2)
+        _quiet("docker", "rm", "-f", *ids, timeout=LABEL_TIMEOUT_S)
     return len(ids)
 
 

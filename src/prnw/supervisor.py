@@ -535,7 +535,9 @@ def kill_command(args) -> int:
     if not sandbox.RUN_RE.fullmatch(run_id) or not run_dir.is_dir():
         print("RUN_NOT_FOUND")
         return 5
-    pid = _wait_pid(run_dir, 2.0)
+    # One budget for the whole command, so the pid wait, the lock wait and the docker calls together stay under 5 s.
+    deadline = time.monotonic() + 4.5
+    pid = _wait_pid(run_dir, 1.5)
     try:
         if pid is None:
             raise OSError("no pid")
@@ -544,7 +546,7 @@ def kill_command(args) -> int:
         print("ALREADY_TERMINAL")
         return 6
     try:
-        with commit_lock(run_dir, wait_s=3.0):
+        with commit_lock(run_dir, wait_s=max(0.1, min(3.0, deadline - time.monotonic() - 1.0))):
             if _terminal(run_dir):
                 print("ALREADY_TERMINAL")
                 return 6
@@ -553,10 +555,11 @@ def kill_command(args) -> int:
         print("KILL_FAILED: %s" % exc)
         return 1
     # A container may still be starting, so look again once before returning.
-    started = time.monotonic()
+    sandbox.LABEL_TIMEOUT_S = max(0.2, min(2.0, (deadline - time.monotonic()) / 4))
     sandbox.remove_by_label(run_id)
     time.sleep(0.15)
-    if time.monotonic() - started < 2.0:  # the second look is skipped when the runtime is slow, to keep the 5 s bound
+    if deadline - time.monotonic() > 0.5:  # the second look only if time is left in the budget
+        sandbox.LABEL_TIMEOUT_S = max(0.2, min(2.0, (deadline - time.monotonic()) / 2))
         sandbox.remove_by_label(run_id)
     print("KILL_ACKNOWLEDGED run_id=%s" % run_id)
     return 0

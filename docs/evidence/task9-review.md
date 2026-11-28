@@ -148,3 +148,22 @@ The fixes for R4-1 to R4-4 have not been re-reviewed.
 ## Test state after round 4 (OBSERVED)
 
 Commit with these changes (see `git log`), Qwen3-4B-Q4_K_M (SHA-256 `7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5`, matching the recorded pin), prompt v2b, OrbStack Docker 29.8.2. Two full runs with `PRNW_MODEL_PATH` set: each 326 tests, 324 passed, 2 failed (R13 timed-run record, R14 results file), 0 skipped, so the 6 real-model tests ran. Logs: `/Users/ky/pnw-task1/r4_real1.log`, `r4_real2.log`. No containers or stall processes left. No Trap Pack file was opened, read or run.
+
+
+## Evidence audit after round 4 (OBSERVED)
+
+A separate model session with a shell (`general-task-execution`, a model session, not human review) audited the round-3 and round-4 claims at `15ae4f4`, read-only on the repo. Report: `/Users/ky/pnw-task1/audit-evidence-4.md`. Verdict: CLAIMS HOLD WITH CORRECTIONS. It reproduced "18 of 19 fail on `dffc6fd`" and "5 of 6 fail on `f0f8e97`", read 324 of 326 in both real-model logs, found the model hash matches the pin, found no Trap Pack path in any commit, and found that no fixture selection oracle or outcome rule changed (the only removed test lines are the two authorized oracle updates and a README count). It could not re-run the real-model tests.
+
+Its corrections, and what I did:
+- The spec's snapshot path was wrong (the code makes `<base>/prnw-<run_id>-<random>/snapshot`): corrected.
+- `PRNW_WORK_DIR` is not checked against `--out` (R4-5): the spec now says so. Not fixed; an owner decision.
+- The kill command's bounds could add up to more than 5 s (pid wait 2 s, lock 3 s, docker 2 s twice): fixed with one 4.5 s budget. Regression test `test_audit4_*` took 5.0 s on `15ae4f4` (fails) and passes now.
+- The "Not fixed" list in call 8 was stale: marked as superseded by call 9.
+- `tests/README.md` counts were from round 3: updated.
+- The R4 fixes had not been re-reviewed: still true, see below.
+
+A second model review session, asked to re-review `f0f8e97..15ae4f4`, returned without doing the review and wrote no report. That is a gap, not a pass. The R4-1 to R4-4 fixes and the kill-budget fix have not had a separate-context review.
+
+## Test state after the audit corrections (OBSERVED)
+
+Qwen3-4B-Q4_K_M (pin matches), prompt v2b, OrbStack. Two full runs: each 327 tests, 325 passed, 2 failed (R13 timed-run record, R14 results file), 0 skipped. Logs: `/Users/ky/pnw-task1/r4c_real1.log`, `r4c_real2.log`. No containers or stall processes left. No Trap Pack file opened, read or run.
