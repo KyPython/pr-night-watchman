@@ -7,7 +7,7 @@ GENESIS = "GENESIS"
 
 def canonical(obj) -> bytes:
     """UTF-8 JSON with sorted keys, compact separators and no ASCII escaping."""
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "backslashreplace")
 
 
 def sha256_hex(data: bytes) -> str:

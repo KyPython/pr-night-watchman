@@ -51,7 +51,7 @@ A test whose runtime or model is missing is skipped with a reason that starts `N
 
 ## State after Tasks 5 to 8
 
-With a container runtime and the model present (Qwen3-4B-Q4_K_M, prompt v2b), 169 of 171 tests pass. The two failures are the R13 timed-run record and the R14 results file, which need real evidence that does not exist yet. With the 0.6B model the R03 selection test fails; see the model comparison in `docs/evidence/task5-8-run.md`. Set `PRNW_MODEL_PATH` to the 4B file to reproduce. See `docs/evidence/task5-8-run.md`.
+With a container runtime and the model present (Qwen3-4B-Q4_K_M, prompt v2b), 254 of 256 tests pass. The two failures are the R13 timed-run record and the R14 results file, which need real evidence that does not exist yet. With the 0.6B model the R03 selection test fails; see the model comparison in `docs/evidence/task5-8-run.md`. After the independent review (`docs/evidence/task9-review.md`) 78 regression tests were added; against the pre-review code 57 of the 65 in-process ones and all 13 end-to-end ones fail. Set `PRNW_MODEL_PATH` to the 4B file to reproduce, and `PRNW_TEST_SRC` to an older `src/` to repeat that check.
 
 Environment needed to run the container tests: a reachable Docker-compatible runtime that holds the pinned image digest, and a `--out` path the runtime shares with its VM (Colima shares the home directory only, so pytest uses `--basetemp=.pytest-tmp`). Set `DOCKER_CONTEXT` if your runtime is not the default, and `PRNW_MODEL_PATH` for the real-model tests.
 

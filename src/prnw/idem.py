@@ -1,4 +1,5 @@
 """Idempotency (spec section 5, requirement R09)."""
+import fcntl
 import hashlib
 import json
 import os
@@ -28,35 +29,41 @@ def _read(path):
     for _ in range(40):
         try:
             return json.loads(Path(path).read_text())
+        except FileNotFoundError:
+            return None
         except (OSError, ValueError):
             time.sleep(0.025)
     return None
 
 
-def reusable(rec) -> bool:
-    return bool(rec) and rec.get("status") == "finished" and rec.get("terminal_state") == "DONE" \
-        and not (set(rec.get("reason_codes") or []) & ENVIRONMENTAL)
+def reusable(rec, runs_dir) -> bool:
+    """A finished DONE run whose reason is not environmental, and whose recorded report still exists."""
+    if not rec or rec.get("status") != "finished" or rec.get("terminal_state") != "DONE":
+        return False
+    if set(rec.get("reason_codes") or []) & ENVIRONMENTAL:
+        return False
+    return (Path(runs_dir) / str(rec.get("run_id")) / "report.json").is_file()
 
 
-def acquire(state_dir: Path, key: str, run_id: str):
-    """Return ("new", None), ("attach", record) or ("dedup", record). The caller owns the run only on "new"."""
+def acquire(state_dir: Path, key: str, run_id: str, runs_dir: Path):
+    """Return ("new", None), ("attach", record) or ("dedup", record). The caller owns the run only on "new".
+
+    Reading, deciding and writing happen under one exclusive lock, so two triggers can never both become the owner.
+    """
     state_dir = Path(state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
-    path = state_dir / (key + ".json")
-    record = {"run_id": run_id, "status": "running", "pid": os.getpid()}
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-    except FileExistsError:
-        existing = _read(path)
-        if existing and existing.get("status") == "running" and _alive(existing.get("pid")):
-            return "attach", existing
-        if reusable(existing):
-            return "dedup", existing
-        write(state_dir, key, record)
-        return "new", None
-    with os.fdopen(fd, "w") as handle:
-        json.dump(record, handle)
-    return "new", None
+    with open(state_dir / (key + ".lock"), "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            existing = _read(state_dir / (key + ".json"))
+            if existing and existing.get("status") == "running" and _alive(existing.get("pid")):
+                return "attach", existing
+            if reusable(existing, runs_dir):
+                return "dedup", existing
+            write(state_dir, key, {"run_id": run_id, "status": "running", "pid": os.getpid()})
+            return "new", None
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def write(state_dir: Path, key: str, record: dict):

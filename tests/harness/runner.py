@@ -16,6 +16,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REAL_DOCKER = shutil.which("docker") or "docker"
+# Where the product is imported from. A reviewer can point PRNW_TEST_SRC at an older copy to prove a test catches an old defect.
+SRC_DIR = os.environ.get("PRNW_TEST_SRC", str(REPO_ROOT / "src"))
 IMAGE_TAG = "python:3.12-slim"
 IMAGE_DIGEST = "sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b"
 IMAGE = "python@" + IMAGE_DIGEST
@@ -26,9 +28,13 @@ log = os.environ["PRNW_SHIM_LOG"]
 real = os.environ["PRNW_REAL_DOCKER"]
 with open(log, "a") as f:
     f.write(json.dumps({{"t": time.time(), "argv": sys.argv[1:]}}) + "\\n")
-if os.environ.get("PRNW_SHIM_MODE") == "unavailable":
+mode = os.environ.get("PRNW_SHIM_MODE")
+if mode == "unavailable":
     sys.stderr.write("Cannot connect to the Docker daemon (test shim)\\n")
     sys.exit(1)
+if mode == "run125" and sys.argv[1:2] == ["run"]:
+    sys.stderr.write("docker: Error response from daemon: test shim refuses to run\\n")
+    sys.exit(125)
 os.execv(real, [real] + sys.argv[1:])
 '''
 
@@ -184,7 +190,7 @@ class Runner:
     def env(self, model: ModelRef, shim="passthrough", extra=None):
         base_path = [str(self.shim_dir), str(Path(REAL_DOCKER).parent), "/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"]
         e = {"PATH": os.pathsep.join(base_path), "HOME": str(self.tmp), "LANG": "en_US.UTF-8",
-             "PYTHONPATH": str(REPO_ROOT / "src"), "PRNW_MODEL_ENDPOINT": model.endpoint,
+             "PYTHONPATH": SRC_DIR, "PRNW_MODEL_ENDPOINT": model.endpoint,
              "PRNW_MODEL_PATH": model.path, "PRNW_SHIM_LOG": str(self.shim_log), "PRNW_REAL_DOCKER": REAL_DOCKER,
              "PRNW_SHIM_MODE": shim, "PYTHONDONTWRITEBYTECODE": "1"}
         for k in ("DOCKER_CONTEXT", "DOCKER_HOST", "TMPDIR"):
@@ -229,7 +235,7 @@ class Runner:
 
     def verify(self, trace: Path):
         p = subprocess.run([sys.executable, "-m", "prnw", "verify", str(trace)], cwd=REPO_ROOT,
-                           env={"PATH": "/usr/bin:/bin", "PYTHONPATH": str(REPO_ROOT / "src"), "HOME": str(self.tmp)},
+                           env={"PATH": "/usr/bin:/bin", "PYTHONPATH": SRC_DIR, "HOME": str(self.tmp)},
                            capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
         return p.returncode, (p.stdout + p.stderr)
 

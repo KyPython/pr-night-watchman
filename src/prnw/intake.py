@@ -1,21 +1,30 @@
-"""PR intake: metadata, revisions, diff and snapshot (spec section 5)."""
+"""PR intake: metadata, revisions, diff and snapshot (spec section 5).
+
+The PR repository is hostile input. Git is run with every repository-controlled execution path switched off
+(no text conversion, no external diff, no hooks, no filesystem monitor), and the snapshot is built from tree objects
+only, so no attribute, filter or archive rule in the repository can change what is tested or run a command.
+"""
 import hashlib
-import io
 import json
 import os
 import re
 import shutil
 import subprocess
-import tarfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .canon import canonical
 
 REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@\-]*")
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+GIT_TIMEOUT = 60
 
 
 class MalformedMetadata(Exception):
+    pass
+
+
+class SnapshotIncomplete(Exception):
     pass
 
 
@@ -60,22 +69,42 @@ def read_metadata(pr_dir: Path):
     return meta, hashlib.sha256(canonical(meta)).hexdigest()
 
 
-def _git(repo: Path, *args, text=True):
+def _git(repo: Path, *args, text=True, stdin=None):
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent", "GIT_CONFIG_GLOBAL": "/dev/null",
-           "GIT_CONFIG_SYSTEM": "/dev/null", "LC_ALL": "C"}
-    p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=env, timeout=120)
+           "GIT_CONFIG_SYSTEM": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+           "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
+    cmd = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat", "-c", "diff.external=",
+           "-c", "core.attributesFile=/dev/null", "-C", str(repo), *args]
+    try:
+        p = subprocess.run(cmd, capture_output=True, env=env, timeout=GIT_TIMEOUT, input=stdin)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise MalformedMetadata("git %s could not complete: %s" % (args[0], type(exc).__name__))
     if p.returncode != 0:
         raise MalformedMetadata("git %s failed: %s" % (args[0], p.stderr.decode(errors="replace").strip()[:200]))
     return p.stdout.decode().strip() if text else p.stdout
 
 
+def _resolve(repo: Path, ref: str) -> str:
+    """Resolve a branch, tag or full SHA to a commit, never by a name that could mean something else."""
+    candidates = [ref] if SHA_RE.fullmatch(ref) else ["refs/heads/" + ref, "refs/tags/" + ref]
+    for c in candidates:
+        try:
+            return _git(repo, "rev-parse", "--verify", "--quiet", c + "^{commit}")
+        except MalformedMetadata:
+            continue
+    raise MalformedMetadata("the ref %r does not resolve to a commit" % ref)
+
+
 def _paths_from_diff(diff: bytes):
+    """Both sides of every file header, so a renamed or deleted path still counts as changed."""
     paths, seen = [], set()
-    for line in diff.decode("utf-8", errors="replace").splitlines():
+    for line in diff.decode("utf-8", errors="backslashreplace").splitlines():
         m = re.match(r"^diff --git a/(.+) b/(.+)$", line)
-        if m and m.group(2) not in seen:
-            seen.add(m.group(2))
-            paths.append(m.group(2))
+        if m:
+            for p in (m.group(1), m.group(2)):
+                if p not in seen:
+                    seen.add(p)
+                    paths.append(p)
     return paths
 
 
@@ -83,12 +112,12 @@ def fetch(pr_dir: Path, meta: dict, meta_sha: str, diff_max_bytes: int) -> Intak
     pr_dir = Path(pr_dir)
     repo = pr_dir / "repo"
     if repo.is_dir():
-        base = _git(repo, "rev-parse", "--verify", meta["base"] + "^{commit}")
-        head = _git(repo, "rev-parse", "--verify", meta["head"] + "^{commit}")
+        base, head = _resolve(repo, meta["base"]), _resolve(repo, meta["head"])
         tree = _git(repo, "rev-parse", "--verify", head + "^{tree}")
-        diff = _git(repo, "diff", "--no-color", "--no-ext-diff", "--binary", base, head, text=False)
-        names = _git(repo, "diff", "--name-only", "-z", base, head, text=False)
-        changed = [n.decode("utf-8", errors="surrogateescape") for n in names.split(b"\0") if n]
+        flags = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames")
+        diff = _git(repo, "diff", *flags, "--binary", base, head, text=False)
+        names = _git(repo, "diff", "--no-renames", "--name-only", "-z", base, head, text=False)
+        changed = [n.decode("utf-8", errors="backslashreplace") for n in names.split(b"\0") if n]
         intake = Intake(meta, meta_sha, repo, base, head, tree, diff, hashlib.sha256(diff).hexdigest(), changed)
     else:
         try:
@@ -100,20 +129,58 @@ def fetch(pr_dir: Path, meta: dict, meta_sha: str, diff_max_bytes: int) -> Intak
     return intake
 
 
+def _safe_parts(path: bytes):
+    parts = path.split(b"/")
+    if not path or path.startswith(b"/") or any(p in (b"", b".", b"..", b".git") for p in parts):
+        raise SnapshotIncomplete("unsafe path in the tree: %r" % path[:80])
+    return parts
+
+
 def export_snapshot(intake: Intake, dest: Path):
-    """Extract the head tree into dest, readable by any user. The product never executes anything from it."""
-    data = _git(intake.repo_dir, "archive", "--format=tar", intake.head_sha, text=False)
+    """Write the frozen head tree to dest from tree objects. No attribute, filter or archive rule applies.
+
+    Returns the number of entries written. Raises SnapshotIncomplete if any entry cannot be written faithfully.
+    """
+    listing = _git(intake.repo_dir, "ls-tree", "-r", "-z", "--full-tree", intake.head_sha, text=False)
+    entries = []
+    for rec in listing.split(b"\0"):
+        if rec:
+            meta, path = rec.split(b"\t", 1)
+            mode, typ, sha = meta.split(b" ")
+            entries.append((mode, typ, sha.decode(), path))
+    if any(typ != b"blob" for _, typ, _, _ in entries):
+        raise SnapshotIncomplete("the tree holds an entry that is not a file (for example a submodule)")
     dest = Path(dest)
-    dest.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
-        tar.extractall(dest, filter="data")
-    for root, dirs, files in os.walk(dest):
-        for name in dirs:
-            os.chmod(os.path.join(root, name), 0o755)
-        for name in files:
-            p = os.path.join(root, name)
-            os.chmod(p, (os.stat(p).st_mode | 0o444) & ~0o022)
-    os.chmod(dest, 0o755)
+    root = os.fsencode(str(dest))
+    os.makedirs(root, exist_ok=True)
+    os.chmod(root, 0o755)
+    blobs = _git(intake.repo_dir, "cat-file", "--batch", text=False, stdin=("".join(e[2] + "\n" for e in entries)).encode())
+    pos = 0
+    for mode, _, sha, path in entries:
+        nl = blobs.index(b"\n", pos)
+        head = blobs[pos:nl].split(b" ")
+        if len(head) != 3 or head[0].decode() != sha:
+            raise SnapshotIncomplete("unexpected object listing for %s" % sha)
+        size = int(head[2])
+        data = blobs[nl + 1:nl + 1 + size]
+        pos = nl + 1 + size + 1
+        target = os.path.join(root, *_safe_parts(path))
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if mode == b"120000":
+                os.symlink(data, target)
+            else:
+                with open(target, "wb") as f:
+                    f.write(data)
+                os.chmod(target, 0o755 if mode == b"100755" else 0o644)
+        except OSError as exc:
+            raise SnapshotIncomplete("cannot write %r: %s" % (path[:80], exc.strerror or type(exc).__name__))
+    for r, dirs, _ in os.walk(root):
+        for d in dirs:
+            p = os.path.join(r, d)
+            if not os.path.islink(p):
+                os.chmod(p, 0o755)
+    return len(entries)
 
 
 def remove_tree(path):

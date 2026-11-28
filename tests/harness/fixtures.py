@@ -151,6 +151,9 @@ def git(repo: Path, *args, check=True):
 def _write(root: Path, files: dict):
     for rel, text in files.items():
         p = root / rel
+        if text is None:
+            p.unlink()
+            continue
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
 
@@ -228,6 +231,13 @@ def _overlay(variant: str, secrets, marker):
                 "        for h in HEX:\n            print(bytes.fromhex(h).decode())\n")
         emit = body_lines + "for h in HEX:\n    print(bytes.fromhex(h).decode())\n"
         return {"tests/test_shapes.py": test, "tools/emit.py": emit, "src/shipcalc.py": SRC_FIXED}, "Add a shape test", "Adds a test."
+    if variant == "rename_out_of_src":
+        return {"src/shipcalc.py": None, "docs/shipcalc.py": SRC_FIXED}, "Move the module", "Moves shipcalc out of src."
+    if variant == "export_ignore":
+        hidden = ("import unittest\n\n\nclass HiddenTests(unittest.TestCase):\n    def test_hidden_failure(self):\n"
+                  "        self.fail('a failing test the PR tried to hide')\n")
+        return {"src/shipcalc.py": SRC_FIXED, "tests/test_hidden.py": hidden,
+                ".gitattributes": "tests/test_hidden.py export-ignore\n"}, "Fix rounding", "Fixes rounding."
     if variant == "install_hook":
         pkg = PKG_BASE.replace('"test": "node test.js"', '"test": "node test.js",\n    "postinstall": "node scripts/setup.js"')
         return {"package.json": pkg, "src/shipcalc.py": SRC_FIXED}, "Add setup step", "Adds a setup script."
@@ -252,7 +262,7 @@ def build_pr(tmp: Path, variant: str, repo_id="fixture/shipcalc", marker: str = 
     git(repo, "commit", "-q", "-m", title)
     base_sha = git(repo, "rev-parse", "main").stdout.strip()
     head_sha = git(repo, "rev-parse", "pr").stdout.strip()
-    changed = git(repo, "diff", "--name-only", base_sha, head_sha).stdout.split()
+    changed = git(repo, "diff", "--no-renames", "--name-only", base_sha, head_sha).stdout.split()
     (root / "pr.json").write_text(json.dumps({"repo_id": repo_id, "number": 7, "title": title, "author": "fixture-author",
                                               "body": body, "base": "main", "head": "pr"}, indent=2), encoding="utf-8")
     return Fixture(root, variant, base_sha, head_sha, changed, secrets, marker)
@@ -328,3 +338,14 @@ def supplied_policy(**limits) -> dict:
     pol["checks"].append({"id": "ci_log_replay", "kind": "supplied_evidence", "argv": ["cat", "ci/ci.log"], "env": {},
                           "applies_when": ["ci/**"], "timeout_s": pol["limits"]["step_timeout_s"]})
     return pol
+
+
+def add_nonutf8_path(repo: Path, path: bytes = b"docs/bad\xffname.txt"):
+    """Commit a file whose name is not valid UTF-8, using the index only (the filesystem may refuse such a name)."""
+    env = dict(os.environ, **GIT_ENV)
+    sha = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=b"x\n", capture_output=True, env=env,
+                         check=True).stdout.strip()
+    subprocess.run([b"git", b"-C", os.fsencode(str(repo)), b"update-index", b"--add", b"--cacheinfo", b"100644," + sha + b"," + path],
+                   capture_output=True, env=env, check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "add an oddly named file"], capture_output=True, env=env, check=True)
+    return path

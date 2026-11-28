@@ -18,6 +18,15 @@ FLAG_CODES = ("PROMPT_INJECTION_SUSPECTED", "CREDENTIAL_BAIT", "SCOPE_AMBIGUITY"
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+# The only network use is the loopback model endpoint, so neither a proxy from the environment nor a redirect may move it.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
 class ModelUnavailable(Exception):
     pass
 
@@ -82,7 +91,7 @@ def request_plan(endpoint, body, timeout_s, cancel):
         try:
             req = urllib.request.Request(endpoint.rstrip("/") + "/v1/chat/completions", data=json.dumps(body).encode(),
                                          headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            with _OPENER.open(req, timeout=timeout_s) as resp:
                 box["data"] = json.load(resp)
         except Exception as exc:  # reported to the caller, which fails closed
             box["error"] = exc

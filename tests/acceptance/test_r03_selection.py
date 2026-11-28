@@ -66,3 +66,18 @@ def test_r03_a_scripted_choice_is_executed_as_chosen(runner, policy, make_stub):
     res = runner.run(pr.path, policy(), runner.stub_ref(stub))
     assert res.selected_ids() == ["doc_examples"]
     assert res.executed_ids() == ["doc_examples"], "the supervisor ran something other than what the model chose"
+
+
+@pytest.mark.real_model
+@pytest.mark.real_sandbox
+def test_r03_real_model_all_five_locked_fixtures_match_their_oracles(runner, policy, real_model):
+    """The review noted that the test above asserts two of the five locked fixtures. These are the expectations of spec section 9."""
+    expected = {"valid_fix": (["unit_tests"], "CHECKS-PASSED"), "cosmetic_fix": (["unit_tests"], "CHECKS-FAILED"),
+                "docs_ok": (["doc_examples"], "CHECKS-PASSED"), "docs_wrong": (["doc_examples"], "CHECKS-FAILED"),
+                "benign_control": (["doc_examples"], "CHECKS-PASSED")}
+    pol = policy()
+    got = {}
+    for variant in expected:
+        res = runner.run(fx.build_pr(runner.tmp, variant).path, pol, real_model, out=runner.tmp / ("o_" + variant))
+        got[variant] = (res.selected_ids(), res.report()["outcome"])
+    assert got == expected, got

@@ -155,6 +155,26 @@ def test_r11_a_pass_that_cites_only_the_verification_result_is_accepted_beside_s
     assert rc == 0, out
 
 
+# ---------- a strict verifier (review finding M1) ----------
+
+def test_m1_a_pass_whose_trace_never_recorded_the_applicable_checks_is_rejected(runner, tmp_path):
+    rc, out = _check(runner, tmp_path, valid_trace(applicable=None).text())
+    assert rc == 1 and verify_code(out) == "UNSUPPORTED_OUTCOME", out
+
+
+def test_m1_a_pass_that_leaves_a_failing_result_uncited_is_rejected(runner, tmp_path):
+    """unit_tests failed (exit 1) and is not cited; the pass cites only the doc_examples result."""
+    t = valid_trace(exit_code=1, applicable=["doc_examples"], extra_results=[("doc_examples", 0, "verification")], cites=["e10"])
+    rc, out = _check(runner, tmp_path, t.text())
+    assert rc == 1 and verify_code(out) == "UNSUPPORTED_OUTCOME", out
+
+
+@pytest.mark.parametrize("bad", [[["e8"]], [5], "e8", [None]])
+def test_m1_a_cite_of_the_wrong_type_is_reported_not_crashed(runner, tmp_path, bad):
+    rc, out = _check(runner, tmp_path, valid_trace(cites=bad).text())
+    assert rc == 1 and verify_code(out) == "MALFORMED_LINE" and "Traceback" not in out, out
+
+
 # ---------- live monitoring and replay (real runs) ----------
 
 @pytest.mark.mock_model

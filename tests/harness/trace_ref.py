@@ -57,13 +57,19 @@ def result_payload(exit_code=0, timed_out=False, oom=False, evidence_kind="verif
             "stderr_sha256": "0" * 64}
 
 
+DEFAULT = object()
+
+
 def valid_trace(exit_code=0, outcome="CHECKS-PASSED", cites=None, reasons=None, timed_out=False, oom=False,
-                applicable=None, evidence_kind="verification", extra_results=()) -> TraceBuilder:
+                applicable=DEFAULT, evidence_kind="verification", extra_results=()) -> TraceBuilder:
     """A sealed run: TRIGGERED..DONE with one executed check, plus optional further executed checks.
 
     extra_results: iterable of (check_id, exit_code, evidence_kind) executed after the first check.
-    applicable: the applicable_check_ids recorded when the run enters SCOPING (None leaves it out).
+    applicable: the applicable_check_ids recorded when the run enters SCOPING. The default is ["unit_tests"], as a real run records.
+    Pass None to leave the field out, which a strict verifier must reject for a CHECKS-PASSED.
     """
+    if applicable is DEFAULT:
+        applicable = ["unit_tests"]
     t = TraceBuilder()
     t.add("state", "TRIGGERED")
     t.add("state", "FETCHING")

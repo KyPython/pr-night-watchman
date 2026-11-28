@@ -1,7 +1,7 @@
 """Append-only, hash-linked trace writer (spec section 5, requirement R11).
 
-Each line is written with a single append write and then synced, so a reader that tails the file
-never sees a half line from this writer, and an earlier line is never rewritten.
+Each line is written with a single append write and then synced, and an earlier line is never rewritten. A reader that
+tails the file could in principle see a partly written last line; the verifier reports that as MALFORMED_LINE.
 """
 import os
 import threading
