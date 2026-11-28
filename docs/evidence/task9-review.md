@@ -1,6 +1,6 @@
 # Task 9: independent review and fixes
 
-Status: DRAFT. Written by the Kiro agent on 2026-11-27. KyJahn alone promotes status. This record describes two review rounds, one evidence audit and my fixes. It is not a certification. The round-2 fixes have not been re-reviewed.
+Status: DRAFT. Written by the Kiro agent on 2026-11-27. KyJahn alone promotes status. This record describes three review rounds, one evidence audit and my fixes. It is not a certification. The round-3 fixes have not been re-reviewed.
 
 ## The review (OBSERVED)
 
@@ -87,3 +87,23 @@ The same agent type, new session, re-reviewed `c0616ac`, reproducing each round-
 Proof the round-2 tests are not vacuous: against `c0616ac`, 21 of the 27 in-process tests fail (the 6 that pass are controls or cases the old code already handled), and all 3 new end-to-end tests fail. One end-to-end test first passed on both versions because of a bug in the test (a `\0` followed by digits was read as an octal escape, so the attack tree was malformed). I found it by inspecting the tree, fixed the test, and only then did it fail on the old code.
 
 Test state after round 2 (OBSERVED): two full runs, each 286 tests, 284 passed, 2 failed (R13 timing record, R14 results file). No containers left. No tracked file holds a private-key header. No Trap Pack file was run or read.
+
+
+## Round 3: re-review of the round-2 changes (OBSERVED)
+
+The first attempt to start the reviewer failed with "Usage limit reached". It ran on a single retry. It re-reviewed only `c0616ac..dffc6fd`. Report: `/Users/ky/pnw-task1/review-semantic-3.md`. Verdict: REJECT. It confirmed N1, N3, N5 to N11, N14, N15 and N17 as fixed, including the critical snapshot-writer fix and the kill and outcome lock (40 randomized races and two set interleavings). N2 was partly fixed and N4 still exploitable.
+
+| ID | Finding | Status now | Regression test (fails on `dffc6fd`) |
+| :--- | :--- | :--- | :--- |
+| R3-1 (critical) | A promisor remote with `core.sshCommand` in the fixture's own config ran a host command when git lazily fetched a missing object; a `file://` promisor copied another repository's objects | Fixed in layers: no lazy fetch, every transport disallowed, helper commands forced to `/usr/bin/false`, and the config families refused | `test_hardening_round3::test_r3_1_*`. On the old code the marker file was created, so the command really ran |
+| R3-2 (high) | A symlink deeper inside `.git` (for example `objects/pack`) made the supervisor read another repository | Fixed: any symlink under `.git` is refused | `test_r3_2_*`. The `refs/heads` case also passes on the old code, probably for an incidental reason (the other repository's commits are missing), so I do not count it as proof |
+| R3-3 (high) | A `-diff` or `binary` attribute turned the diff into a binary patch, so the static gate and the model saw nothing | Fixed: `--text`. This changes the diff hash definition in the spec | `test_r3_3_*` |
+| R3-4 | Under a strict umask the snapshot was unreadable to the container user | Fixed: exact modes | `test_r3_4_*` |
+| R3-5 | Two directories differing only by case were merged | Fixed | `test_r3_5_*` |
+| R3-6 | The spec overclaimed the repository-shape and diff-settings rules | Reworded as a list of known paths, not a proof | none |
+
+Proof the round-3 tests are not vacuous: against `dffc6fd`, 18 of the 19 fail. The one that passes is the `refs/heads` case above. Two defects in my first attempt at these fixes were caught by the existing tests before commit: a set operation left on a variable I had changed to a dict, and refusing two settings the round-1 tests deliberately neutralize instead.
+
+Test state after round 3 (OBSERVED): two full runs, each 305 tests, 303 passed, 2 failed (R13 timing record, R14 results file). No containers left.
+
+A side effect I caused, and fixed: after the second run your default Docker context was `default` instead of `orbstack`. `~/.docker/config.json` had been rewritten at 03:16:43, the same second `colima stop --profile pnw` finished, and its `currentContext` line was gone. My inference is that the stop, run in a shell where I had exported `DOCKER_CONTEXT=colima-pnw`, cleared it. Earlier stops did not do this, so the cause is not shown. I restored it with `docker context use orbstack` and confirmed the OrbStack daemon answers. From now on Colima is stopped without that variable set.

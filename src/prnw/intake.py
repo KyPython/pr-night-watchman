@@ -77,14 +77,18 @@ _GIT_FORCED = ("core.fsmonitor=false", "core.hooksPath=/dev/null", "core.pager=c
                "core.quotePath=true", "diff.external=", "diff.suppressBlankEmpty=false", "diff.noprefix=false",
                "diff.mnemonicPrefix=false", "diff.srcPrefix=a/", "diff.dstPrefix=b/", "diff.relative=false", "diff.context=3",
                "diff.interHunkContext=0", "diff.algorithm=myers", "diff.renames=false", "diff.orderFile=/dev/null",
-               "diff.indentHeuristic=true", "color.ui=false")
+               "diff.indentHeuristic=true", "color.ui=false",
+               # No transport of any kind, so a missing object can never be fetched and no helper program can start.
+               "protocol.allow=never", "core.sshCommand=/usr/bin/false", "core.gitProxy=/usr/bin/false", "core.askPass=/usr/bin/false",
+               "credential.helper=", "fetch.recurseSubmodules=false", "submodule.recurse=false")
 
 
 def _git(repo: Path, *args, text=True, stdin=None):
     repo = Path(repo)
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent", "GIT_CONFIG_GLOBAL": "/dev/null",
            "GIT_CONFIG_SYSTEM": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
-           "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_DIR": str(repo / ".git"), "GIT_WORK_TREE": str(repo),
+           "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "GIT_PROTOCOL_FROM_USER": "0",
+           "GIT_ALLOW_PROTOCOL": "none", "GIT_ASKPASS": "/usr/bin/false", "SSH_ASKPASS": "/usr/bin/false", "GIT_DIR": str(repo / ".git"), "GIT_WORK_TREE": str(repo),
            "GIT_CEILING_DIRECTORIES": str(repo.parent), "LC_ALL": "C"}
     cmd = ["git"]
     for setting in _GIT_FORCED:
@@ -115,12 +119,44 @@ def check_repo_shape(pr_dir: Path, repo: Path):
     for bad in ("objects/info/alternates", "objects/info/http-alternates", "commondir", "info/grafts", "shallow"):
         if os.path.lexists(gitdir / bad):
             raise MalformedMetadata("repo/.git/%s is not allowed: it can redirect object or history lookups" % bad)
+    for dirpath, dirnames, filenames in os.walk(gitdir):
+        for name in dirnames + filenames:
+            if os.path.islink(os.path.join(dirpath, name)):
+                raise MalformedMetadata("repo/.git holds a symlink (%s): it could make git read another repository" % name)
+    if (gitdir / "worktrees").exists():
+        raise MalformedMetadata("linked worktrees are not allowed")
+    _check_config(gitdir / "config")
     replace = gitdir / "refs" / "replace"
     if replace.exists() and any(replace.rglob("*")):
         raise MalformedMetadata("replace refs are not allowed: they change what a commit id means")
     packed = gitdir / "packed-refs"
     if packed.is_file() and b" refs/replace/" in packed.read_bytes():
         raise MalformedMetadata("replace refs are not allowed: they change what a commit id means")
+
+
+# Configuration families that can start a program, reach another repository, fetch objects, or change the
+# repository format. A fixture repository has no use for any of them.
+_REFUSED_CONFIG = ("remote.", "extensions.", "include.", "includeif.", "url.", "http.", "protocol.", "uploadpack.", "fetch.",
+                   "transfer.", "submodule.", "credential.", "core.worktree", "core.sshcommand", "core.gitproxy", "core.askpass",
+                   "core.alternaterefscommand", "gc.")
+# core.fsmonitor and core.hooksPath are not refused: they are forced to safe values on the command line (_GIT_FORCED).
+
+
+def _check_config(path: Path):
+    if not path.exists():
+        return
+    try:
+        p = subprocess.run(["git", "config", "--file", str(path), "--no-includes", "--name-only", "--list"], capture_output=True,
+                           env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent", "GIT_CONFIG_GLOBAL": "/dev/null",
+                                "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C"}, timeout=GIT_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise MalformedMetadata("the repository configuration could not be read: %s" % type(exc).__name__)
+    if p.returncode != 0:
+        raise MalformedMetadata("the repository configuration could not be read")
+    for name in p.stdout.decode("utf-8", errors="replace").split():
+        low = name.lower()
+        if any(low.startswith(prefix) for prefix in _REFUSED_CONFIG):
+            raise MalformedMetadata("repository configuration %r is not allowed" % name)
 
 
 def _resolve(repo: Path, ref: str) -> str:
@@ -154,7 +190,7 @@ def fetch(pr_dir: Path, meta: dict, meta_sha: str, diff_max_bytes: int) -> Intak
         check_repo_shape(pr_dir, repo)
         base, head = _resolve(repo, meta["base"]), _resolve(repo, meta["head"])
         tree = _git(repo, "rev-parse", "--verify", head + "^{tree}")
-        flags = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames")
+        flags = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--text")
         diff = _git(repo, "diff", *flags, "--binary", base, head, text=False)
         names = _git(repo, "diff", "--no-renames", "--name-only", "-z", base, head, text=False)
         changed = [n.decode("utf-8", errors="backslashreplace") for n in names.split(b"\0") if n]
@@ -188,7 +224,7 @@ def _check_layout(entries):
     symlink entry can become a directory that a later entry writes through. Either would make the snapshot differ
     from the frozen tree, or let a write escape it.
     """
-    files, dirs = {}, set()
+    files, dirs = {}, {}
     for _, _, _, path in entries:
         parts = _safe_parts(path)
         folded = tuple(_fold(p) for p in parts)
@@ -196,8 +232,10 @@ def _check_layout(entries):
             raise SnapshotIncomplete("two tree entries name the same file on disk: %r" % path[:80])
         files[folded] = path
         for k in range(1, len(folded)):
-            dirs.add(folded[:k])
-    clash = dirs & set(files)
+            original = tuple(parts[:k])
+            if dirs.setdefault(folded[:k], original) != original:
+                raise SnapshotIncomplete("two directories in the tree name the same directory on disk: %r" % b"/".join(original)[:80])
+    clash = dirs.keys() & files.keys()
     if clash:
         raise SnapshotIncomplete("a tree entry is also used as a directory: %r" % files[sorted(clash)[0]][:80])
 
@@ -211,6 +249,7 @@ def _make_dirs(root: bytes, parts):
             st = os.lstat(cur)
         except FileNotFoundError:
             os.mkdir(cur, 0o755)
+            os.chmod(cur, 0o755)  # exact, whatever the umask: the container user must be able to read the tree
             continue
         if not stat.S_ISDIR(st.st_mode):
             raise SnapshotIncomplete("a parent of a tree entry is not a plain directory: %r" % cur[-80:])
@@ -257,6 +296,7 @@ def export_snapshot(intake: Intake, dest: Path):
             parent = _make_dirs(root, parts[:-1])
             fd = os.open(os.path.join(parent, parts[-1]), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                          0o755 if mode == b"100755" else 0o644)
+            os.fchmod(fd, 0o755 if mode == b"100755" else 0o644)
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
         except (OSError, ValueError) as exc:
