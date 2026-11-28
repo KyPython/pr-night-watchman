@@ -201,9 +201,9 @@ def fetch(pr_dir: Path, meta: dict, meta_sha: str, diff_max_bytes: int) -> Intak
         check_repo_shape(pr_dir, repo)
         base, head = _resolve(repo, meta["base"]), _resolve(repo, meta["head"])
         tree = _git(repo, "rev-parse", "--verify", head + "^{tree}")
-        flags = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--text")
+        flags = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--text", "--ignore-submodules=none")
         diff = _git(repo, "diff", *flags, "--binary", base, head, text=False)
-        names = _git(repo, "diff", "--no-renames", "--name-only", "-z", base, head, text=False)
+        names = _git(repo, "diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", base, head, text=False)
         changed = [n.decode("utf-8", errors="backslashreplace") for n in names.split(b"\0") if n]
         intake = Intake(meta, meta_sha, repo, base, head, tree, diff, hashlib.sha256(diff).hexdigest(), changed)
     else:

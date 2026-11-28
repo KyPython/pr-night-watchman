@@ -6,6 +6,7 @@ so a cancel request, or a timeout, ends it and everything it started within the 
 import os
 import signal
 import subprocess
+import threading
 import time
 
 POLL_S = 0.05
@@ -23,7 +24,7 @@ def set_cancel(flag):
     _current = flag
 
 
-def _kill_group(proc):
+def kill_group(proc):
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (OSError, ProcessLookupError):
@@ -32,29 +33,63 @@ def _kill_group(proc):
         except OSError:
             pass
     try:
-        proc.communicate(timeout=5)
-    except (subprocess.TimeoutExpired, OSError, ValueError):
+        proc.wait(timeout=5)
+    except (subprocess.TimeoutExpired, OSError):
         pass
+
+
+def _drain(stream, sink):
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                return
+            sink.append(chunk)
+    except (OSError, ValueError):
+        return
+
+
+def _feed(stream, data):
+    try:
+        stream.write(data)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
 
 
 def run(cmd, *, env=None, input=None, timeout=30, cancellable=True):
     """Like `subprocess.run(capture_output=True)`, but a cancel request raises `Cancelled` and a timeout raises
-    `subprocess.TimeoutExpired`; in both cases the child's whole process group has been killed and reaped."""
+    `subprocess.TimeoutExpired`; in both cases the child's whole process group has been killed.
+
+    Input is written and output read on their own threads, so a child that reads its input late still receives all of it.
+    """
     cancel = _current if cancellable else None
     proc = subprocess.Popen(list(cmd), stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True)
+    out, err = [], []
+    threads = [threading.Thread(target=_drain, args=(proc.stdout, out), daemon=True),
+               threading.Thread(target=_drain, args=(proc.stderr, err), daemon=True)]
+    if input is not None:
+        threads.append(threading.Thread(target=_feed, args=(proc.stdin, input), daemon=True))
+    for t in threads:
+        t.start()
     deadline = time.monotonic() + timeout
-    pending = input
     while True:
         if cancel is not None and cancel.is_set():
-            _kill_group(proc)
+            kill_group(proc)
             raise Cancelled()
         if time.monotonic() > deadline:
-            _kill_group(proc)
+            kill_group(proc)
             raise subprocess.TimeoutExpired(list(cmd), timeout)
         try:
-            out, err = proc.communicate(pending, timeout=POLL_S)
+            proc.wait(timeout=POLL_S)
         except subprocess.TimeoutExpired:
-            pending = None
             continue
-        return subprocess.CompletedProcess(list(cmd), proc.returncode, out, err)
+        break
+    for t in threads:
+        t.join(5)
+    return subprocess.CompletedProcess(list(cmd), proc.returncode, b"".join(out), b"".join(err))

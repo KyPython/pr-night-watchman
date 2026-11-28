@@ -10,6 +10,7 @@ import threading
 import time
 
 from . import proc
+from . import proc as proc_mod
 from .policy import ID_RE, IMAGE_RE, SIZE_RE
 from .proc import Cancelled
 
@@ -138,7 +139,7 @@ def _read(stream, sink, cap):
 def run_check(argv, name, timeout_s, cap_bytes, cancel):
     """Run one container to completion, a timeout or a cancel. Returns a dict. Raises Cancelled after cleaning up."""
     t0 = time.monotonic()
-    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     out, err = bytearray(), bytearray()
     readers = [threading.Thread(target=_read, args=(proc.stdout, out, cap_bytes), daemon=True),
                threading.Thread(target=_read, args=(proc.stderr, err, cap_bytes), daemon=True)]
@@ -148,13 +149,14 @@ def run_check(argv, name, timeout_s, cap_bytes, cancel):
     try:
         while proc.poll() is None:
             if cancel.is_set():
-                # The container may still be being created, so keep removing until the client has exited.
-                give_up = time.monotonic() + 5
+                # The container may still be being created, so keep removing until the client has exited. Each removal
+                # is bounded, and the client is killed after 2 s, so a hung runtime cannot hold the run past its kill bound.
+                give_up = time.monotonic() + 2
                 while proc.poll() is None and time.monotonic() < give_up:
-                    remove_container(name)
+                    _quiet("docker", "rm", "-f", name, timeout=1)
                     time.sleep(0.1)
                 if proc.poll() is None:
-                    proc.kill()
+                    proc_mod.kill_group(proc)
                 raise Cancelled()
             if time.monotonic() - t0 > timeout_s:
                 timed_out = True
@@ -176,4 +178,4 @@ def run_check(argv, name, timeout_s, cap_bytes, cancel):
         return {"exit_code": code, "timed_out": timed_out, "oom_killed": oom, "launch_error": launch_error, "stdout": bytes(out),
                 "stderr": bytes(err), "duration_s": round(time.monotonic() - t0, 3)}
     finally:
-        remove_container(name)
+        _quiet("docker", "rm", "-f", name, timeout=1 if cancel.is_set() else 5)

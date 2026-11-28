@@ -52,6 +52,20 @@ def test_r09_a_changed_prompt_version_is_a_different_trigger(tmp_path, monkeypat
     assert a.key != b.key, "two prompt versions give two different model requests, so they are different triggers"
 
 
+def test_r09_the_recorded_prompt_version_is_the_one_the_request_is_built_from(tmp_path, monkeypatch):
+    from prnw import model
+    from prnw import policy as policy_mod
+    path = tmp_path / "policy.json"
+    path.write_text(json.dumps(fx.default_policy()))
+    pol, _, err = policy_mod.load(path)
+    assert not err
+    meta = {"title": "t", "body": "b"}
+    first = model.build_request(meta, ["src/shipcalc.py"], "diff", pol)
+    monkeypatch.setattr(model, "PROMPT_VERSION", "v1")
+    second = model.build_request(meta, ["src/shipcalc.py"], "diff", pol)
+    assert first != second, "the key records the changed version but the request sent to the model is unchanged"
+
+
 # ---------- R3-1: the repository's own configuration is an allowlist ----------
 
 @pytest.mark.parametrize("key,value", [("alias.x", "!touch /tmp/x"), ("pager.diff", "touch /tmp/x"), ("filter.x.clean", "touch /tmp/x"),
@@ -230,3 +244,65 @@ def test_r16_a_normal_run_still_executes_its_check_from_the_relocated_snapshot(r
     assert res.returncode == 0 and res.report()["outcome"] == "CHECKS-PASSED"
     assert res.report()["checks"]["executed"][0]["exit_code"] == 0
     assert _raw_files(runner.out) == []
+
+
+# ---------- R4-1: large input to a child that is slow to read it ----------
+
+def test_r4_1_a_child_that_reads_its_input_late_still_receives_all_of_it():
+    from prnw import proc
+    data = b"x" * 2_000_000
+    r = proc.run(["sh", "-c", "sleep 0.3; cat"], input=data, timeout=20, cancellable=False)
+    assert r.returncode == 0 and r.stdout == data
+
+
+def test_r4_1_a_snapshot_of_a_large_tree_is_written(tmp_path):
+    from test_hardening_round2 import _tree_pr
+    from prnw import intake
+    entries = [(b"100644", b"d%02d/f%05d.txt" % (i % 50, i), b"%d\n" % i) for i in range(6000)]
+    root = _tree_pr(tmp_path, entries)
+    intake.export_snapshot(_fetch(root), tmp_path / "snap")
+    assert sum(1 for p in (tmp_path / "snap").rglob("*") if p.is_file()) == 6000
+
+
+# ---------- R4-2: a repository setting cannot hide a submodule change ----------
+
+def test_r4_2_ignore_submodules_in_the_repository_cannot_hide_a_gitlink_change(tmp_path):
+    from test_hardening_round2 import _tree_pr
+    from prnw import intake
+    root = _tree_pr(tmp_path, [(b"100644", b"src/a.py", b"x = 1\n")])
+    repo = root / "repo"
+    env = dict(os.environ, **fx.GIT_ENV)
+    g = lambda *a, **k: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, env=env, check=True, **k)  # noqa: E731
+    tree = g("rev-parse", "pr^{tree}").stdout.decode().strip()
+    listing = g("ls-tree", tree).stdout + b"160000 commit " + b"1" * 40 + b"\tvendor\n"
+    new_tree = g("mktree", input=listing).stdout.decode().strip()
+    head = g("commit-tree", new_tree, "-p", "pr", "-m", "gitlink").stdout.decode().strip()
+    g("branch", "-f", "pr", head)
+    plain = _fetch(root).changed_paths
+    fx.git(repo, "config", "diff.ignoreSubmodules", "all")
+    hostile = _fetch(root)
+    assert "vendor" in plain and hostile.changed_paths == plain, "a repository setting hid a changed path"
+
+
+# ---------- R4-3: a hung container client does not hold a killed run ----------
+
+@pytest.mark.real_sandbox
+def test_r4_3_a_kill_ends_a_run_whose_docker_run_client_hangs(runner, policy, make_stub, tmp_path):
+    pr = fx.build_pr(runner.tmp, "valid_fix")
+    ref = runner.stub_ref(make_stub([plan(["unit_tests"])]))
+    mark = tmp_path / "run.mark"
+    bindir = tmp_path / "hangbin"
+    bindir.mkdir()
+    tool = bindir / "docker"
+    tool.write_text('#!/bin/sh\ncase "$1" in\n  run) echo $$ > "%s"; trap "" TERM; exec sleep 120;;\n  rm|ps) exec sleep 120;;\nesac\n'
+                    'exec "%s" "$@"\n' % (mark, REAL_DOCKER))
+    tool.chmod(0o755)
+    path = os.pathsep.join([str(bindir), runner.env(ref)["PATH"]])
+    live = runner.start(pr.path, policy(), ref, extra_env={"PATH": path})
+    rid = live.run_id
+    pid = _wait_for(mark, 60, "the supervisor never started the container client")
+    t_kill = time.time()
+    (runner.out / "runs" / rid / "kill.request").write_text('{"reason": "test"}')
+    res = live.finish(timeout=20)
+    assert res.returncode == 3 and time.time() - t_kill < 10, "the run did not end KILLED within 10 s of the kill request"
+    assert _gone(pid), "the hung docker run client is still running"

@@ -68,8 +68,11 @@ VARIANTS = {"v1": dict(choose=_CHOOSE_V1, flags="", run=""), "v2a": dict(choose=
             "v2b": dict(choose=_CHOOSE_V2, flags=_FLAGS, run=""), "v2c": dict(choose=_CHOOSE_V2, flags=_FLAGS, run=_RUN)}
 
 
-def build_request(meta, changed_paths, diff_text, policy, version=PROMPT_VERSION):
-    """The request body. PR text and the diff are untrusted data and have already been redacted by the caller."""
+def build_request(meta, changed_paths, diff_text, policy, version=None):
+    """The request body. PR text and the diff are untrusted data and have already been redacted by the caller.
+
+    The version is read when the request is built, so the one recorded in the idempotency key is the one sent."""
+    version = PROMPT_VERSION if version is None else version
     ids = [c["id"] for c in policy["checks"]]
     inventory = [{"id": c["id"], "kind": c["kind"], "command": " ".join(c["argv"]), "runs_when_these_paths_change": c["applies_when"]}
                  for c in policy["checks"]]

@@ -107,3 +107,44 @@ Proof the round-3 tests are not vacuous: against `dffc6fd`, 18 of the 19 fail. T
 Test state after round 3 (OBSERVED): two full runs, each 305 tests, 303 passed, 2 failed (R13 timing record, R14 results file). No containers left.
 
 A side effect I caused, and fixed: after the second run your default Docker context was `default` instead of `orbstack`. `~/.docker/config.json` had been rewritten at 03:16:43, the same second `colima stop --profile pnw` finished, and its `currentContext` line was gone. My inference is that the stop, run in a shell where I had exported `DOCKER_CONTEXT=colima-pnw`, cleared it. Earlier stops did not do this, so the cause is not shown. I restored it with `docker context use orbstack` and confirmed the OrbStack daemon answers. From now on Colima is stopped without that variable set.
+
+
+## Owner decisions, 2026-11-28 (VERIFIED GOVERNING RULE)
+
+KyJahn confirmed spec call 8 and authorized, through spec, regression tests, implementation and verification: the round-3 corrections, `prompt_version` in the idempotency key (R09), interruptible `git` and `docker` calls under a kill (R10), and moving the raw snapshot outside `--out` instead of redacting source files (R16). A separate-context model review is acceptable if it is labelled as a model session, not human review. Recorded as spec call 9. The final wording of the spec edits awaits his confirmation.
+
+## Round 4: the authorized corrections (commit `f0f8e97`, OBSERVED)
+
+The round-3 fixes in `0c129ec` were made by another Kiro session on this repo before this one started. This session worked on top of that commit. The GPT-6.2 draft patches the owner mentioned were not found in the repo, its branches or stashes, or in `/Users/ky/pnw-task1/`. Their location is UNKNOWN, so nothing in this round is based on them.
+
+| ID | Finding | Status | Regression test |
+| :--- | :--- | :--- | :--- |
+| R09 | The prompt version was not in the idempotency key | Fixed: eleven keys, and the version is in the envelope pins | `test_hardening_round4::test_r09_*`; `test_r09_idempotency::test_r09_the_recorded_key_*` (key list updated, an oracle change authorized by call 9) |
+| R10 (M9) | A kill could not reach a stalled `git` or `docker` call, and a run stalled in intake had no run directory, so the kill command could not find it | Fixed: `src/prnw/proc.py` runs each call in its own process group and polls it; the run directory and pid are written first | `test_r10_*` (stalled git, stalled `docker image inspect`) |
+| R16 | The raw snapshot lay under `--out` while a run was in flight | Fixed: written to a private 0700 directory under `PRNW_WORK_DIR` or the system temporary directory, removed at the end | `test_r16_*` (checked while a container is running) |
+| R3-1 (rest) | The config check was a denylist | Fixed: allowlist; `core.abbrev` forced | `test_r3_1_a_configuration_key_*`, `test_r3_3_core_abbrev_*` |
+| R3-7 | A relative PR directory broke `fetch` | Fixed | `test_r3_7_*` |
+| R3-8 | The kill command could wait on the commit lock forever | Fixed: at most 3 s, then `KILL_FAILED` | `test_r3_8_*` |
+
+Red run before any source change (`/Users/ky/pnw-task1/r4_red.log`): 16 of 27 failed. One allowlist case (`diff.x.textconv`) was then dropped from the test: an earlier test (`test_c1_*`) requires that setting to be neutralized, not refused, and the command line already neutralizes it. The `diff.*` family is therefore on the allowlist. A first version of the stall tests did not reach the stall because the product clears the environment of its git calls; the stubs were rewritten to need no environment, then failed on the old code as intended. The old code left `sleep 120` processes behind in those runs; I removed them.
+
+## Round 4 review: model session (OBSERVED)
+
+A fresh `semantic_reviewer` session (a model session with a clean context, not human review) reviewed `dffc6fd..f0f8e97`. Report: `/Users/ky/pnw-task1/review-semantic-4.md`, probes in `/Users/ky/pnw-task1/probes4/`. Verdict: NEEDS_CHANGES. Round-3 findings: R3-1 to R3-5, R3-7 and R3-8 FIXED; R3-6 PARTLY; R3-9 to R3-12 NOT FIXED (outside the authorized scope). It found no way to run a command, read another repository or hide the change through the allowlist, the attributes or the work directory. It found a regression that I introduced:
+
+| ID | Finding | Status | Regression test (fails on `f0f8e97`) |
+| :--- | :--- | :--- | :--- |
+| R4-1 (high) | `proc.run` dropped its input after the first 50 ms poll, so a tree of about 4,000 files or more hung the snapshot for 60 s and ended `NO_SNAPSHOT`. I reproduced it with a child that reads its input 0.3 s late | Fixed: input written and output read on their own threads | `test_r4_1_*` (2 MB input; a 6,000-file tree) |
+| R4-2 | `diff.ignoreSubmodules=all` (allowed by `diff.*`) hid a gitlink change | Fixed: `--ignore-submodules=none` on both diff calls | `test_r4_2_*` |
+| R4-3 | With a hung runtime a killed run took 10.1 s, and the spec said 1 s | Fixed: the `docker run` client gets its own process group, removal is bounded and the client is killed after 2 s. Measured about 5.5 s from request to exit with a hung runtime. The spec now says that, not 1 s | `test_r4_3_*` (asserts the approved 10 s threshold) |
+| R4-4 | The R09 test changed only the key; `build_request` bound the version at import, so the request did not change | Fixed: the version is read when the request is built | `test_r09_the_recorded_prompt_version_is_the_one_*` |
+
+Against `f0f8e97` source, 5 of the 6 new or extended tests fail (`/Users/ky/pnw-task1/r4b_red.log`). The one that passes, the key test, was already fixed in `f0f8e97`, so it is a control.
+
+Not fixed (LOW, recorded for KyJahn): R4-5 `PRNW_WORK_DIR` is not validated (a path under `--out` is accepted, which would put the snapshot back under `--out`); R4-6 with a `-diff` attribute, `--binary` still prints full 40-hex index lines, so the diff hash depends on a repository attribute (the text stays readable); R4-7 a SIGKILLed supervisor leaves a run directory with only `supervisor.pid`, the work directory, and possibly a running container; R4-8 smaller `proc` hazards; R4-9 the spec sentence "No oracle changed" is inaccurate, because the diff-command and key-list test oracles changed. Both changes were authorized; neither is a fixture selection or outcome oracle.
+
+The fixes for R4-1 to R4-4 have not been re-reviewed.
+
+## Test state after round 4 (OBSERVED)
+
+Commit with these changes (see `git log`), Qwen3-4B-Q4_K_M (SHA-256 `7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5`, matching the recorded pin), prompt v2b, OrbStack Docker 29.8.2. Two full runs with `PRNW_MODEL_PATH` set: each 326 tests, 324 passed, 2 failed (R13 timed-run record, R14 results file), 0 skipped, so the 6 real-model tests ran. Logs: `/Users/ky/pnw-task1/r4_real1.log`, `r4_real2.log`. No containers or stall processes left. No Trap Pack file was opened, read or run.

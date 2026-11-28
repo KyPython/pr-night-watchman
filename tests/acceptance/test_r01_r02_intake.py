@@ -38,7 +38,7 @@ def test_r02_envelope_pins_resolved_revisions_and_hashes(runner, policy, make_st
     assert (trig["base_sha"], trig["head_sha"]) == (pr.base_sha, pr.head_sha)
     assert trig["head_tree_sha"] == fx.git(repo, "rev-parse", "pr^{tree}").stdout.strip()
     import os
-    diff = subprocess.run(["git", "-C", str(repo), "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--text", "--binary", pr.base_sha, pr.head_sha],
+    diff = subprocess.run(["git", "-C", str(repo), "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--text", "--ignore-submodules=none", "--binary", pr.base_sha, pr.head_sha],
                           capture_output=True, env=dict(os.environ, **fx.GIT_ENV), check=True).stdout
     assert trig["diff_sha256"] == sha(diff)
     assert env["pins"]["policy_sha256"] == sha(pol.read_bytes())
