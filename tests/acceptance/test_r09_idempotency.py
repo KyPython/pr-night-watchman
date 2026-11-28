@@ -104,11 +104,11 @@ def test_r09_the_recorded_key_recomputes_from_its_recorded_inputs(runner, policy
     env = res.envelope()
     inputs = env["idempotency_inputs"]
     assert sorted(inputs) == sorted(["repo_id", "number", "base_sha", "head_sha", "head_tree_sha", "diff_sha256",
-                                     "pr_metadata_sha256", "policy_sha256", "model_digest", "sandbox_image_digest"])
+                                     "pr_metadata_sha256", "policy_sha256", "model_digest", "prompt_version", "sandbox_image_digest"])
     assert env["idempotency_key"] == hashlib.sha256(canonical(inputs)).hexdigest()
     trig, pins = env["trigger"], env["pins"]
     assert all(inputs[k] == trig[k] for k in ("repo_id", "number", "base_sha", "head_sha", "head_tree_sha", "diff_sha256", "pr_metadata_sha256"))
-    assert all(inputs[k] == pins[k] for k in ("policy_sha256", "model_digest", "sandbox_image_digest"))
+    assert all(inputs[k] == pins[k] for k in ("policy_sha256", "model_digest", "prompt_version", "sandbox_image_digest"))
 
 
 @pytest.mark.infra

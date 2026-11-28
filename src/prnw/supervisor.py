@@ -9,15 +9,17 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
 import signal
 import sys
+import tempfile
 import threading
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import idem, intake, model, outcome, redact, sandbox, staticgate
+from . import idem, intake, model, outcome, proc, redact, sandbox, staticgate
 from . import policy as policy_mod
 from .canon import sha256_hex
 from .sandbox import Cancelled, PolicyDenied
@@ -58,6 +60,7 @@ class Supervisor:
         self.writer = None
         self.run_dir = None
         self.snapshot = None
+        self.work_dir = None
         self.owns_state = False
         self.state_dir = self.out / "state"
         self.results, self.flags, self.extra = [], [], []
@@ -111,20 +114,29 @@ class Supervisor:
     def execute(self) -> int:
         code = 4
         try:
+            # The run directory and the pid exist before anything is read, so a kill finds a run that is still in intake.
+            self.make_run_dir()
+            self.install_signals()
+            killed_early = False
             try:
                 self.prelude()
+            except Cancelled:
+                killed_early = True
             except AuditFailed:
                 raise
             except Exception as exc:  # fail closed: record the run as aborted, never crash without an ending
                 self.abort = ("INTERNAL_ERROR", "scope_gate", "unexpected error before the run: %s" % type(exc).__name__)
-            if not self.abort:
+            if not self.abort and not killed_early:
                 done = self.handshake()
                 if done is not None:
+                    self.drop_run_dir()
                     return done
             self.say("RUN_ID=%s" % self.run_id)
             self.say("PR NIGHT-WATCHMAN | RUN %s | COST $0.00" % self.run_id)
             self.open_trace()
             self.start_watcher()
+            if killed_early:
+                return self.finish_killed()
             try:
                 code = self.flow()
             except Cancelled:
@@ -137,11 +149,38 @@ class Supervisor:
             code = self.audit_failed(exc)
         finally:
             self.stop_watcher.set()
-            if self.snapshot:
-                intake.remove_tree(self.snapshot)
+            self.remove_snapshot()
             if self.writer:
                 self.writer.close()
         return code
+
+    def make_run_dir(self):
+        try:
+            self.run_dir = self.out / "runs" / self.run_id
+            self.run_dir.mkdir(parents=True)
+            # The pid is written before the trace so the kill command never finds a live run without one.
+            (self.run_dir / "supervisor.pid").write_text(str(os.getpid()))
+        except OSError as exc:
+            self.run_dir = None
+            raise AuditFailed("cannot create the run directory: %s" % exc)
+        self.cancel.path = str(self.run_dir / "kill.request")
+        proc.set_cancel(self.cancel)
+
+    def drop_run_dir(self):
+        """A repeated trigger launches nothing and leaves no run behind."""
+        if self.run_dir is not None:
+            shutil.rmtree(self.run_dir, ignore_errors=True)
+            self.run_dir = None
+
+    def install_signals(self):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, lambda *_: self.cancel.set())
+
+    def remove_snapshot(self):
+        if self.work_dir:
+            intake.remove_tree(self.work_dir)
+            self.work_dir = None
+        self.snapshot = None
 
     def prelude(self):
         pol, self.policy_sha, perr = policy_mod.load(self.policy_path)
@@ -181,7 +220,7 @@ class Supervisor:
             "base_sha": it.base_sha if it else None, "head_sha": it.head_sha if it else None,
             "head_tree_sha": it.head_tree_sha if it else None, "diff_sha256": it.diff_sha256 if it else None,
             "pr_metadata_sha256": self.meta_sha, "policy_sha256": self.policy_sha, "model_digest": self.model_digest,
-            "sandbox_image_digest": policy_mod.image_digest(pol) if pol else None}
+            "prompt_version": model.PROMPT_VERSION, "sandbox_image_digest": policy_mod.image_digest(pol) if pol else None}
         self.key = idem.key_of(self.inputs)
 
     def handshake(self):
@@ -197,25 +236,15 @@ class Supervisor:
         return 0
 
     def open_trace(self):
-        try:
-            self.run_dir = self.out / "runs" / self.run_id
-            self.run_dir.mkdir(parents=True)
-            # The pid is written before the trace so the kill command never finds a live run without one.
-            (self.run_dir / "supervisor.pid").write_text(str(os.getpid()))
-        except OSError as exc:
-            raise AuditFailed("cannot create the run directory: %s" % exc)
-        self.cancel.path = str(self.run_dir / "kill.request")
         trig = {k: self.inputs[k] for k in ("repo_id", "number", "base_sha", "head_sha", "head_tree_sha", "diff_sha256",
                                               "pr_metadata_sha256")}
         pins = {"policy_sha256": self.policy_sha, "model_id": os.path.basename(self.model_path) if self.model_path else None,
-                "model_digest": self.model_digest, "sandbox_image_digest": self.inputs["sandbox_image_digest"]}
+                "model_digest": self.model_digest, "prompt_version": model.PROMPT_VERSION,
+                "sandbox_image_digest": self.inputs["sandbox_image_digest"]}
         self.writer = TraceWriter(self.run_dir / "trace.jsonl", redact.redact_obj(
             {"run_id": self.run_id, "idempotency_key": self.key, "idempotency_inputs": self.inputs, "trigger": trig, "pins": pins}))
 
     def start_watcher(self):
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(sig, lambda *_: self.cancel.set())
-
         def watch():
             while not self.stop_watcher.wait(0.05):
                 if self.cancel.is_set():
@@ -293,8 +322,12 @@ class Supervisor:
             self.emit("decision", "EXECUTING", "supervisor", {"note": "the pinned image is not available from the container runtime"})
             return "SANDBOX_UNAVAILABLE"
         self.check()
-        self.snapshot = self.run_dir / "snapshot"
         try:
+            # The raw snapshot is not an audit file, so it lives outside --out in a private directory (spec section 5).
+            base = Path(os.environ.get("PRNW_WORK_DIR") or tempfile.gettempdir())
+            base.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.work_dir = Path(tempfile.mkdtemp(prefix="prnw-%s-" % self.run_id, dir=str(base)))
+            self.snapshot = self.work_dir / "snapshot"
             intake.export_snapshot(it, self.snapshot)
         except (intake.SnapshotIncomplete, intake.MalformedMetadata, OSError) as exc:
             self.emit("guardrail", "EXECUTING", "supervisor", {"code": "NO_SNAPSHOT", "source": "scope_gate",
@@ -449,9 +482,21 @@ def run_command(args) -> int:
 
 
 @contextlib.contextmanager
-def commit_lock(run_dir: Path):
+def commit_lock(run_dir: Path, wait_s=None):
+    """The lock that orders a kill against the outcome write. With `wait_s` it gives up (OSError) instead of waiting forever."""
     with open(Path(run_dir) / "commit.lock", "a+") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        if wait_s is None:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        else:
+            end = time.monotonic() + wait_s
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= end:
+                        raise OSError("the commit lock is held by the run")
+                    time.sleep(0.05)
         try:
             yield
         finally:
@@ -499,7 +544,7 @@ def kill_command(args) -> int:
         print("ALREADY_TERMINAL")
         return 6
     try:
-        with commit_lock(run_dir):
+        with commit_lock(run_dir, wait_s=3.0):
             if _terminal(run_dir):
                 print("ALREADY_TERMINAL")
                 return 6
@@ -508,8 +553,10 @@ def kill_command(args) -> int:
         print("KILL_FAILED: %s" % exc)
         return 1
     # A container may still be starting, so look again once before returning.
+    started = time.monotonic()
     sandbox.remove_by_label(run_id)
     time.sleep(0.15)
-    sandbox.remove_by_label(run_id)
+    if time.monotonic() - started < 2.0:  # the second look is skipped when the runtime is slow, to keep the 5 s bound
+        sandbox.remove_by_label(run_id)
     print("KILL_ACKNOWLEDGED run_id=%s" % run_id)
     return 0

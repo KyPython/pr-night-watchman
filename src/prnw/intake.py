@@ -15,6 +15,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import proc
 from .canon import canonical
 
 REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@\-]*")
@@ -77,7 +78,7 @@ _GIT_FORCED = ("core.fsmonitor=false", "core.hooksPath=/dev/null", "core.pager=c
                "core.quotePath=true", "diff.external=", "diff.suppressBlankEmpty=false", "diff.noprefix=false",
                "diff.mnemonicPrefix=false", "diff.srcPrefix=a/", "diff.dstPrefix=b/", "diff.relative=false", "diff.context=3",
                "diff.interHunkContext=0", "diff.algorithm=myers", "diff.renames=false", "diff.orderFile=/dev/null",
-               "diff.indentHeuristic=true", "color.ui=false",
+               "diff.indentHeuristic=true", "color.ui=false", "core.abbrev=auto",
                # No transport of any kind, so a missing object can never be fetched and no helper program can start.
                "protocol.allow=never", "core.sshCommand=/usr/bin/false", "core.gitProxy=/usr/bin/false", "core.askPass=/usr/bin/false",
                "credential.helper=", "fetch.recurseSubmodules=false", "submodule.recurse=false")
@@ -95,7 +96,7 @@ def _git(repo: Path, *args, text=True, stdin=None):
         cmd += ["-c", setting]
     cmd += ["-C", str(repo), *args]
     try:
-        p = subprocess.run(cmd, capture_output=True, env=env, timeout=GIT_TIMEOUT, input=stdin)
+        p = proc.run(cmd, env=env, timeout=GIT_TIMEOUT, input=stdin)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise MalformedMetadata("git %s could not complete: %s" % (args[0], type(exc).__name__))
     if p.returncode != 0:
@@ -134,29 +135,39 @@ def check_repo_shape(pr_dir: Path, repo: Path):
         raise MalformedMetadata("replace refs are not allowed: they change what a commit id means")
 
 
-# Configuration families that can start a program, reach another repository, fetch objects, or change the
-# repository format. A fixture repository has no use for any of them.
-_REFUSED_CONFIG = ("remote.", "extensions.", "include.", "includeif.", "url.", "http.", "protocol.", "uploadpack.", "fetch.",
-                   "transfer.", "submodule.", "credential.", "core.worktree", "core.sshcommand", "core.gitproxy", "core.askpass",
-                   "core.alternaterefscommand", "gc.")
-# core.fsmonitor and core.hooksPath are not refused: they are forced to safe values on the command line (_GIT_FORCED).
+# The repository's own configuration is hostile input. It is accepted only if every key is one that git writes itself
+# when it creates a repository, or one that is neutralized on the command line (_GIT_FORCED, --no-ext-diff,
+# --no-textconv, core.hooksPath and core.fsmonitor forced off), or one that cannot start a program, reach another
+# repository or change what a commit id means. Anything else (every remote, promisor, partial-clone, include, URL rewrite,
+# transport, credential, filter, alias, pager or editor setting) refuses the run.
+_ALLOWED_CONFIG = {"core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "core.ignorecase",
+                   "core.precomposeunicode", "core.symlinks", "core.autocrlf", "core.eol", "core.safecrlf", "core.quotepath",
+                   "core.abbrev", "init.defaultbranch", "core.fsmonitor", "core.hookspath", "core.pager"}
+_ALLOWED_PREFIXES = ("user.", "branch.", "diff.")
 
 
 def _check_config(path: Path):
     if not path.exists():
         return
     try:
-        p = subprocess.run(["git", "config", "--file", str(path), "--no-includes", "--name-only", "--list"], capture_output=True,
-                           env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent", "GIT_CONFIG_GLOBAL": "/dev/null",
-                                "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C"}, timeout=GIT_TIMEOUT)
+        p = proc.run(["git", "config", "--file", str(path), "--no-includes", "--list", "-z"],
+                     env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent", "GIT_CONFIG_GLOBAL": "/dev/null",
+                          "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C"}, timeout=GIT_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise MalformedMetadata("the repository configuration could not be read: %s" % type(exc).__name__)
     if p.returncode != 0:
         raise MalformedMetadata("the repository configuration could not be read")
-    for name in p.stdout.decode("utf-8", errors="replace").split():
+    for entry in p.stdout.decode("utf-8", errors="replace").split("\0"):
+        if not entry:
+            continue
+        name, _, value = entry.partition("\n")
         low = name.lower()
-        if any(low.startswith(prefix) for prefix in _REFUSED_CONFIG):
-            raise MalformedMetadata("repository configuration %r is not allowed" % name)
+        if low not in _ALLOWED_CONFIG and not low.startswith(_ALLOWED_PREFIXES):
+            raise MalformedMetadata("repository configuration %r is not allowed" % name[:80])
+        if low == "core.repositoryformatversion" and value.strip() != "0":
+            raise MalformedMetadata("repository format version %r is not allowed" % value.strip()[:20])
+        if low == "core.bare" and value.strip().lower() not in ("false", "no", "off", "0", ""):
+            raise MalformedMetadata("a bare repository is not allowed")
 
 
 def _resolve(repo: Path, ref: str) -> str:
@@ -184,7 +195,7 @@ def _paths_from_diff(diff: bytes):
 
 
 def fetch(pr_dir: Path, meta: dict, meta_sha: str, diff_max_bytes: int) -> Intake:
-    pr_dir = Path(pr_dir)
+    pr_dir = Path(os.path.abspath(pr_dir))
     repo = pr_dir / "repo"
     if repo.is_dir() or os.path.islink(repo):
         check_repo_shape(pr_dir, repo)

@@ -9,7 +9,7 @@ from pathlib import Path
 from .canon import canonical
 
 KEYS = ("repo_id", "number", "base_sha", "head_sha", "head_tree_sha", "diff_sha256", "pr_metadata_sha256", "policy_sha256",
-        "model_digest", "sandbox_image_digest")
+        "model_digest", "prompt_version", "sandbox_image_digest")
 ENVIRONMENTAL = {"MODEL_UNAVAILABLE", "SANDBOX_UNAVAILABLE"}
 
 

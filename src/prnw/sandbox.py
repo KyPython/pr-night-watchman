@@ -9,17 +9,15 @@ import subprocess
 import threading
 import time
 
+from . import proc
 from .policy import ID_RE, IMAGE_RE, SIZE_RE
+from .proc import Cancelled
 
 RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}")
 WORKDIR = "/work"
 
 
 class PolicyDenied(Exception):
-    pass
-
-
-class Cancelled(Exception):
     pass
 
 
@@ -65,29 +63,32 @@ def container_name(run_id, check_id):
 
 def image_available(image: str) -> bool:
     try:
-        p = subprocess.run(["docker", "image", "inspect", image], capture_output=True, timeout=15)
+        p = proc.run(["docker", "image", "inspect", image], timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return False
     return p.returncode == 0
 
 
-def _quiet(*args, timeout=30):
+def _quiet(*args, timeout=30, cancellable=False):
+    """A docker call whose result the caller only reads. Cleanup calls are never cancellable: they run because of a cancel."""
     try:
-        return subprocess.run(list(args), capture_output=True, text=True, timeout=timeout)
+        p = proc.run(list(args), timeout=timeout, cancellable=cancellable)
     except (OSError, subprocess.TimeoutExpired):
         return None
+    return subprocess.CompletedProcess(p.args, p.returncode, p.stdout.decode("utf-8", errors="replace"),
+                                       p.stderr.decode("utf-8", errors="replace"))
 
 
 def remove_container(name: str):
-    _quiet("docker", "rm", "-f", name)
+    _quiet("docker", "rm", "-f", name, timeout=5)
 
 
 def remove_by_label(run_id: str) -> int:
-    """Remove every container carrying the run label. Returns how many were found."""
-    p = _quiet("docker", "ps", "-aq", "--filter", "label=prnw.run_id=%s" % run_id)
+    """Remove every container carrying the run label. Returns how many were found. Each call is bounded to 2 s."""
+    p = _quiet("docker", "ps", "-aq", "--filter", "label=prnw.run_id=%s" % run_id, timeout=2)
     ids = p.stdout.split() if p and p.returncode == 0 else []
     if ids:
-        _quiet("docker", "rm", "-f", *ids)
+        _quiet("docker", "rm", "-f", *ids, timeout=2)
     return len(ids)
 
 
@@ -97,7 +98,7 @@ NEVER_STARTED = "0001-01-01T00:00:00Z"
 def inspect_state(name):
     """The container's recorded state, or None if the runtime has no such container. Tried twice."""
     for _ in range(2):
-        p = _quiet("docker", "inspect", "-f", "{{json .State}}", name, timeout=15)
+        p = _quiet("docker", "inspect", "-f", "{{json .State}}", name, timeout=15, cancellable=True)
         if p and p.returncode == 0:
             try:
                 return json.loads(p.stdout)
