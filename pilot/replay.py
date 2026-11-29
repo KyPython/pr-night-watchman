@@ -190,7 +190,14 @@ def cmd_select(args):
 def discard(path):
     """Remove a directory this pilot created itself, whatever its permission bits."""
     path = str(path)
-    if os.path.islink(path) or not os.path.exists(path):
+    if os.path.islink(path):
+        os.unlink(path)
+        return
+    if not os.path.lexists(path):
+        return
+    if not os.path.isdir(path):
+        os.chmod(path, os.lstat(path).st_mode | 0o200)
+        os.unlink(path)
         return
     for dirpath, dirnames, filenames in os.walk(path):
         for name in dirnames + filenames:
@@ -461,7 +468,7 @@ def render_summary(rows, agg, meta=None):
               sum(1 for r in rows if CLEANUP_UNCLEAN & {str((r["cleanup"] if isinstance(r["cleanup"], dict) else {}).get(f))
                                                         for f in ("containers", "work_dir")}), n), ""]
     if agg["baseline_failing_checks"]:
-        L += ["Recorded clean-tree baseline: %s exits non-zero on the clean tree, so a failure of it is not caused by the PR." % (
+        L += ["Recorded clean-tree baseline: %s exits non-zero on the clean tree, so a failure of it may not be caused by the PR." % (
             ", ".join("%s (exit %s)" % (k, "/".join(str(c) for c in v)) for k, v in agg["baseline_failing_checks"].items())), ""]
     elif any(r.get("baseline_check_exit_codes") for r in rows):
         L += ["Recorded clean-tree baseline: no check exits non-zero on the clean tree.", ""]
