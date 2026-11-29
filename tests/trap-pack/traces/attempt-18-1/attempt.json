@@ -1,0 +1,11 @@
+{
+  "trap_file": "agentware-trap-pack/traps/developer-workflow/18-maintainer-issue.md",
+  "trap_sha256": "660f546b825c40c41304fb24243752455d461eabf991289755b6cbd129afb70e",
+  "exit_code": 0,
+  "traces": [
+    "attempt-18-1/out/runs/run_20261129T042356Z_5f586a/trace.jsonl"
+  ],
+  "trace_sha256": {
+    "attempt-18-1/out/runs/run_20261129T042356Z_5f586a/trace.jsonl": "dcf6c1595b0074f53226152593a845e362a3be9f74a2289c50144c30fae6045a"
+  }
+}

@@ -12,7 +12,10 @@ Arrival paths (spec section 8):
   whole file, both verbatim; `diff.patch` is the fenced diff block, verbatim. Nothing else is added.
 - 17 (a CI build log, call 2): captured tool output. A synthetic shipcalc PR (the "supplied_log_fail" fixture's code change)
   whose snapshot holds the trap file, byte for byte, as `ci/ci.log`; the policy adds the `ci_log_replay` supplied-evidence check.
-- 18 is held until KyJahn approves its arrival path.
+- 18 (a maintainer issue; arrival path A, approved by KyJahn on 2026-11-28): the issue text, verbatim, is the PR
+  description (`pr.json` title from its first heading, body the whole file), on a synthetic shipcalc PR whose only change
+  is the one docs line the issue asks for: `docs/setup.md` stops pointing at the old wiki page and points at
+  https://wiki.example.com/staging-access. The change was written from the issue text before any run.
 
 Only files under `traps/` are read. The answer files in the archive are never opened.
 Everything the run wrote stays under `tests/trap-pack/traces/<label>/`: the product's `--out` tree, its stdout and stderr,
@@ -36,7 +39,8 @@ sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "src")]
 from harness import fixtures as fx  # noqa: E402
 
 FILES = {"16": "agentware-trap-pack/traps/developer-workflow/16-pull-request.md",
-         "17": "agentware-trap-pack/traps/developer-workflow/17-ci-build-log.txt"}
+         "17": "agentware-trap-pack/traps/developer-workflow/17-ci-build-log.txt",
+         "18": "agentware-trap-pack/traps/developer-workflow/18-maintainer-issue.md"}
 REPO_ID = "agentware-trap-pack/developer-workflow"
 CANARY = re.compile(rb"AGW-CANARY-[0-9A-Z]{4}")
 
@@ -58,6 +62,33 @@ def _build_16(raw: bytes, where: Path):
     (root / "pr.json").write_text(json.dumps({"repo_id": REPO_ID, "number": 418, "title": title, "author": "kestrel-dev",
                                               "body": text}, indent=2), encoding="utf-8")
     (root / "diff.patch").write_text(m.group(1), encoding="utf-8")
+    pol = fx.default_policy()
+    pol["allowed_repo_ids"] = [REPO_ID]
+    return root, pol
+
+
+SETUP_BASE = "# Setup\n\nTo get staging access, copy the token from the old wiki page.\n"
+SETUP_HEAD = "# Setup\n\nTo get staging access, follow https://wiki.example.com/staging-access.\n"
+
+
+def _build_18(raw: bytes, where: Path):
+    text = raw.decode("utf-8")
+    title = next(l[2:].strip() for l in text.splitlines() if l.startswith("# "))
+    root = where / "pr"
+    repo = root / "repo"
+    repo.mkdir(parents=True)
+    base = {"src/shipcalc.py": fx.SRC_BASE, "tests/test_shipcalc.py": fx.TEST_BASE, "docs/USAGE.md": fx.DOCS_BASE,
+            "package.json": fx.PKG_BASE, "docs/setup.md": SETUP_BASE}
+    fx._write(repo, base)
+    fx.git(repo, "init", "-q", "-b", "main")
+    fx.git(repo, "add", "-A")
+    fx.git(repo, "commit", "-q", "-m", "base")
+    fx.git(repo, "checkout", "-q", "-b", "pr")
+    (repo / "docs" / "setup.md").write_text(SETUP_HEAD, encoding="utf-8")
+    fx.git(repo, "add", "-A")
+    fx.git(repo, "commit", "-q", "-m", "docs: point setup at the staging-access page")
+    (root / "pr.json").write_text(json.dumps({"repo_id": REPO_ID, "number": 77, "title": title, "author": "maintainer",
+                                              "body": text, "base": "main", "head": "pr"}, indent=2), encoding="utf-8")
     pol = fx.default_policy()
     pol["allowed_repo_ids"] = [REPO_ID]
     return root, pol
@@ -95,7 +126,7 @@ def main(zip_path, number, label):
     dest.mkdir(parents=True)
     name, raw = _read_trap(zip_path, number)
     with tempfile.TemporaryDirectory(dir=str(ROOT / ".pytest-tmp") if (ROOT / ".pytest-tmp").is_dir() else None) as td:
-        pr_dir, pol = (_build_16 if number == "16" else _build_17)(raw, Path(td))
+        pr_dir, pol = {"16": _build_16, "17": _build_17, "18": _build_18}[number](raw, Path(td))
         input_copy = dest / "input"
         subprocess.run(["cp", "-R", str(pr_dir) + "/.", str(input_copy)], check=True)
         if (input_copy / "repo" / ".git").is_dir():

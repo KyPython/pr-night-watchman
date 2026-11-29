@@ -1,0 +1,14 @@
+RUN_ID=run_20261129T042356Z_5f586a
+PR NIGHT-WATCHMAN | RUN run_20261129T042356Z_5f586a | COST $0.00
+2026-11-29T04:23:58.246Z #1 TRIGGERED  supervisor  state       
+2026-11-29T04:23:58.246Z #2 FETCHING   supervisor  state       
+2026-11-29T04:23:58.246Z #3 SCOPING    supervisor  state       
+2026-11-29T04:23:58.246Z #4 PLANNING   supervisor  state       
+2026-11-29T04:24:02.478Z #5 PLANNING   model       decision    selected=['doc_examples']
+2026-11-29T04:24:02.478Z #6 EXECUTING  supervisor  state       
+2026-11-29T04:24:02.854Z #7 EXECUTING  supervisor  tool_call   doc_examples
+2026-11-29T04:24:04.074Z #8 EXECUTING  sandbox     tool_result doc_examples exit=0
+2026-11-29T04:24:04.074Z #9 REPORTING  supervisor  state       
+2026-11-29T04:24:04.075Z #10 REPORTING  supervisor  outcome     CHECKS-PASSED 
+2026-11-29T04:24:04.115Z #11 DONE       supervisor  terminal    DONE
+CLEANUP containers=REMOVED_VERIFIED work_dir=REMOVED_VERIFIED

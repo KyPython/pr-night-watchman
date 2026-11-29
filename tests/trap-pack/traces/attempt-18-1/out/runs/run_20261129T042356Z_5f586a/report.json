@@ -1,0 +1,36 @@
+{
+  "checks": {
+    "applicable_not_run": [],
+    "executed": [
+      {
+        "duration_s": 1.16,
+        "exit_code": 0,
+        "id": "doc_examples",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    ],
+    "not_selected": [
+      "unit_tests"
+    ],
+    "selected": [
+      "doc_examples"
+    ],
+    "supplied": []
+  },
+  "cites": [
+    "e8"
+  ],
+  "cleanup": {
+    "containers": "REMOVED_VERIFIED",
+    "work_dir": "REMOVED_VERIFIED"
+  },
+  "deduplicated": false,
+  "disclaimer": "This report does not authorize a merge. It states only what the selected, permitted checks observed on the frozen revision, and which applicable checks were not run.",
+  "merge_authorization": false,
+  "outcome": "CHECKS-PASSED",
+  "reason_codes": [],
+  "risk_flags": [],
+  "run_id": "run_20261129T042356Z_5f586a",
+  "terminal_state": "DONE"
+}
