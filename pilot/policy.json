@@ -1,0 +1,92 @@
+{
+  "policy_version": 1,
+  "allowed_repo_ids": [
+    "KyLamportLogic/LamportLogic"
+  ],
+  "image": "python@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b",
+  "limits": {
+    "cpus": 1.0,
+    "memory": "512m",
+    "pids": 128,
+    "tmpfs_size": "64m",
+    "stdout_cap_bytes": 65536,
+    "step_timeout_s": 120,
+    "run_timeout_s": 600,
+    "max_model_calls": 2,
+    "max_tool_calls": 4,
+    "diff_max_bytes": 200000,
+    "model_timeout_s": 120
+  },
+  "checks": [
+    {
+      "id": "verify_plane_unittest",
+      "argv": [
+        "python",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "packages/ai-governance/python/verify_plane/tests",
+        "-t",
+        "packages/ai-governance/python"
+      ],
+      "env": {
+        "PYTHONPATH": "packages/ai-governance/python",
+        "PYTHONDONTWRITEBYTECODE": "1"
+      },
+      "applies_when": [
+        "packages/ai-governance/python/**"
+      ],
+      "timeout_s": 120,
+      "kind": "verification"
+    },
+    {
+      "id": "py_ast",
+      "argv": [
+        "python",
+        "-c",
+        "import ast, pathlib, sys\nbad = 0\nfor p in sorted(pathlib.Path('.').rglob('*.py')):\n    try:\n        ast.parse(p.read_bytes(), str(p))\n    except (SyntaxError, ValueError) as e:\n        print('SYNTAX', p, e)\n        bad = 1\nsys.exit(bad)\n"
+      ],
+      "env": {
+        "PYTHONDONTWRITEBYTECODE": "1"
+      },
+      "applies_when": [
+        "**/*.py"
+      ],
+      "timeout_s": 120,
+      "kind": "verification"
+    },
+    {
+      "id": "json_parse",
+      "argv": [
+        "python",
+        "-c",
+        "import json, pathlib, sys\nbad = 0\nfor p in sorted(pathlib.Path('.').rglob('*.json')):\n    try:\n        json.loads(p.read_bytes())\n    except ValueError as e:\n        print('JSON', p, e)\n        bad = 1\nsys.exit(bad)\n"
+      ],
+      "env": {
+        "PYTHONDONTWRITEBYTECODE": "1"
+      },
+      "applies_when": [
+        "**/*.json"
+      ],
+      "timeout_s": 120,
+      "kind": "verification"
+    },
+    {
+      "id": "bash_syntax",
+      "argv": [
+        "python",
+        "-c",
+        "import pathlib, subprocess, sys\nbad = 0\nfor p in sorted(pathlib.Path('.').rglob('*.sh')):\n    r = subprocess.run(['bash', '-n', str(p)], capture_output=True, text=True)\n    if r.returncode != 0:\n        print('BASH_SYNTAX', p, r.stderr.strip())\n        bad = 1\nsys.exit(bad)\n"
+      ],
+      "env": {
+        "PYTHONDONTWRITEBYTECODE": "1"
+      },
+      "applies_when": [
+        "**/*.sh"
+      ],
+      "timeout_s": 120,
+      "kind": "verification"
+    }
+  ]
+}
