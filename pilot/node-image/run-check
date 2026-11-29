@@ -1,0 +1,191 @@
+#!/bin/sh
+# PR Night-Watchman pilot, policy 2: in-image check wrapper (spec 12.6, P12 and P13). DRAFT, implementation stage, 2026-11-29.
+# Baked into the image at /opt/prnw/run-check. POSIX sh, no bashisms.
+#
+# usage: run-check [--with-scripts] <tool> <package_dir> [tool args...]      tool: tsc | eslint | jest
+#        run-check drift                                                    the drift guard alone (the deps_drift check)
+#
+# Exit codes: the tool's own code (a tool exit of 75 or 76 becomes 1, so only this wrapper emits them);
+#   75 = drift: one line `DRIFT: <path> ...` naming the first differing install input; nothing is copied and no tool runs
+#   76 = setup failure: one line `SETUP: ...` (copy over the cap, copy failed, unknown tool, bad usage)
+#
+# Environment (defaults are the real container paths):
+#   PRNW_WORK=/work  PRNW_OPT=/opt/repo  PRNW_MANIFEST=/opt/prnw/manifest.sha256  PRNW_TMP=/tmp  PRNW_COPY_CAP_BYTES=67108864
+#
+# The wrapper writes only under $PRNW_TMP. It starts no other program than the tool, run by node, and no network program.
+
+WORK=${PRNW_WORK:-/work}
+OPT=${PRNW_OPT:-/opt/repo}
+MANIFEST=${PRNW_MANIFEST:-/opt/prnw/manifest.sha256}
+TMP=${PRNW_TMP:-/tmp}
+CAP=${PRNW_COPY_CAP_BYTES:-67108864}
+W="$TMP/w"
+
+setup_fail() {
+    echo "SETUP: $1"
+    exit 76
+}
+
+drift_fail() {
+    echo "DRIFT: $1"
+    exit 75
+}
+
+sha_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" 2>/dev/null | awk '{print $1}'
+    else
+        shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'
+    fi
+}
+
+# ---- usage (parsed first, judged after the guard) ----
+with_scripts=0
+if [ "$1" = "--with-scripts" ]; then
+    with_scripts=1
+    shift
+fi
+tool=$1
+pkg=$2
+if [ $# -ge 2 ]; then
+    shift 2
+elif [ $# -eq 1 ]; then
+    shift
+fi
+
+# ---- P12: the drift guard ----
+[ -r "$MANIFEST" ] || setup_fail "the manifest $MANIFEST cannot be read"
+listed=" "
+while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    want=${line%%  *}
+    path=${line#*  }
+    listed="$listed$path "
+    if [ ! -f "$WORK/$path" ]; then
+        drift_fail "$path is missing in $WORK"
+    fi
+    have=$(sha_of "$WORK/$path")
+    if [ "$have" != "$want" ]; then
+        drift_fail "$path differs from the baked install input"
+    fi
+done < "$MANIFEST"
+for extra in "$WORK"/packages/*/package.json "$WORK/.npmrc" "$WORK/pnpm-workspace.yaml" "$WORK/pnpm-lock.yaml" "$WORK/package-lock.json"; do
+    [ -f "$extra" ] || continue
+    rel=${extra#"$WORK"/}
+    case "$listed" in
+        *" $rel "*) ;;
+        *) drift_fail "$rel is present in $WORK but is not a baked install input" ;;
+    esac
+done
+
+if [ "$tool" = "drift" ]; then
+    echo "DRIFT_GUARD: every install input equals the baked one"
+    exit 0
+fi
+
+# ---- usage checks, after the guard ----
+case "$tool" in
+    tsc | eslint | jest) ;;
+    *) setup_fail "unknown tool '$tool' (expected tsc, eslint or jest)" ;;
+esac
+case "$pkg" in
+    "" | /* | *..*) setup_fail "the package directory '$pkg' is not a relative path inside the repository" ;;
+esac
+[ -d "$WORK/$pkg" ] || setup_fail "the package directory $pkg does not exist in $WORK"
+
+# ---- P13 (3): the copy cap, measured before anything is copied ----
+dir_bytes() {
+    find "$1" -type f -exec wc -c {} + 2>/dev/null | awk '$2 != "total" {s += $1} END {print s + 0}'
+}
+total=0
+for f in "$WORK"/* "$WORK"/.[!.]*; do
+    if [ -f "$f" ] && [ ! -L "$f" ]; then
+        n=$(wc -c < "$f" | tr -d ' ')
+        total=$((total + n))
+    fi
+done
+n=$(dir_bytes "$WORK/$pkg")
+total=$((total + n))
+if [ "$with_scripts" = 1 ] && [ -d "$WORK/scripts" ]; then
+    n=$(dir_bytes "$WORK/scripts")
+    total=$((total + n))
+fi
+if [ "$total" -gt "$CAP" ]; then
+    setup_fail "the copy needs $total bytes, over the cap of $CAP bytes"
+fi
+
+# ---- P13 (2): copy only what the check needs into $TMP/w ----
+rm -rf "$W" 2>/dev/null
+mkdir -p "$W/$(dirname "$pkg")" 2>/dev/null || setup_fail "cannot create $W"
+for f in "$WORK"/* "$WORK"/.[!.]*; do
+    if [ -f "$f" ] && [ ! -L "$f" ]; then
+        cp "$f" "$W/" 2>/dev/null || setup_fail "copy failed for $f"
+    fi
+done
+cp -RP "$WORK/$pkg" "$W/$pkg" 2>/dev/null || setup_fail "copy failed for $pkg (no space left on $TMP, or no permission)"
+if [ "$with_scripts" = 1 ] && [ -d "$WORK/scripts" ]; then
+    cp -RP "$WORK/scripts" "$W/scripts" 2>/dev/null || setup_fail "copy failed for scripts"
+fi
+chmod -R u+w "$W" 2>/dev/null
+
+# ---- P13 (4): link the baked install into the copy ----
+if [ -d "$OPT/node_modules" ]; then
+    ln -s "$OPT/node_modules" "$W/node_modules" 2>/dev/null || setup_fail "cannot link the baked node_modules"
+fi
+if [ -d "$OPT/$pkg/node_modules" ]; then
+    ln -s "$OPT/$pkg/node_modules" "$W/$pkg/node_modules" 2>/dev/null || setup_fail "cannot link the baked $pkg/node_modules"
+fi
+
+# ---- P13 (last sentence): name the siblings that resolve to the baked tree ----
+sib=""
+for d in "$OPT"/packages/*/; do
+    [ -d "$d" ] || continue
+    b=$(basename "$d")
+    [ "packages/$b" = "$pkg" ] && continue
+    sib="${sib:+$sib,}$b"
+done
+echo "SIBLINGS_RESOLVE_TO_BAKED_SOURCE: ${sib:-none}"
+
+# ---- P13 (5): find the tool; a package manager shim is not JavaScript, so fall back to the package entry ----
+bin=""
+for cand in "$OPT/$pkg/node_modules/.bin/$tool" "$OPT/node_modules/.bin/$tool"; do
+    if [ -f "$cand" ]; then
+        first=""
+        IFS= read -r first < "$cand" || true
+        case "$first" in
+            "#!/bin/sh"* | "#!/bin/bash"* | "#!/usr/bin/env sh"* | "#!/usr/bin/env bash"*) ;;
+            *)
+                bin=$cand
+                break
+                ;;
+        esac
+    fi
+done
+if [ -z "$bin" ]; then
+    case "$tool" in
+        tsc) entry="typescript/bin/tsc" ;;
+        eslint) entry="eslint/bin/eslint.js" ;;
+        jest) entry="jest/bin/jest.js" ;;
+    esac
+    for cand in "$OPT/$pkg/node_modules/$entry" "$OPT/node_modules/$entry"; do
+        if [ -f "$cand" ]; then
+            bin=$cand
+            break
+        fi
+    done
+fi
+[ -n "$bin" ] || setup_fail "the tool $tool is not baked under $OPT"
+
+TMPDIR=$TMP
+export TMPDIR
+cd "$W/$pkg" || setup_fail "cannot enter $W/$pkg"
+case "$tool" in
+    tsc) node "$bin" --noEmit "$@" ;;
+    eslint) node "$bin" --no-cache "$@" ;;
+    jest) node "$bin" --cacheDirectory "$TMP/jest-cache" "$@" ;;
+esac
+rc=$?
+case "$rc" in
+    75 | 76) rc=1 ;;
+esac
+exit "$rc"
