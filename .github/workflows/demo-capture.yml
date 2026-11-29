@@ -1,0 +1,131 @@
+# ChatGPT GPT-6.2, 2026-11-29 UTC. One-off recording branch; do not merge.
+name: Night-Watchman genuine demo recording
+on:
+  push:
+    branches: [night-watchman-demo-capture]
+    paths: ['.github/workflows/demo-capture.yml']
+permissions: {}
+jobs:
+  record:
+    if: github.repository == 'KyPython/pr-night-watchman'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    env:
+      IMAGE: python@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b
+      MODEL_SHA: 7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5
+    steps:
+      - name: Prepare original demo, pinned local inference, and screen recorder
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/prnw-video"
+          mkdir -p "$root/repo" "$root/evidence" "$root/llama"
+          git -C "$root/repo" init -q
+          git -C "$root/repo" fetch --no-tags https://github.com/KyPython/pr-night-watchman.git 10fde3e0d0fee1060d3f20d938594899ef39658f
+          git -C "$root/repo" checkout --detach FETCH_HEAD
+          test "$(git -C "$root/repo" rev-parse HEAD)" = 10fde3e0d0fee1060d3f20d938594899ef39658f
+          docker pull "$IMAGE"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb xterm x11-utils ffmpeg fonts-dejavu-core
+          curl --fail --location --retry 2 --max-time 300 -o "$root/llama.tar.gz" https://github.com/ggml-org/llama.cpp/releases/download/b12831/llama-b12831-bin-ubuntu-arm64.tar.gz
+          echo "b74908b805aaba0abe39e9438af9a29935b4fafa3022c564c081a1513c66f05b  $root/llama.tar.gz" | sha256sum -c -
+          tar -xzf "$root/llama.tar.gz" -C "$root/llama"
+          mkdir -p "$root/repo/models"
+          curl --fail --location --retry 2 --max-time 480 -o "$root/repo/models/Qwen3-4B-Q4_K_M.gguf" https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf
+          echo "$MODEL_SHA  $root/repo/models/Qwen3-4B-Q4_K_M.gguf" | sha256sum -c -
+      - name: Record actual unattended demo execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/prnw-video"
+          export DISPLAY=:99
+          Xvfb "$DISPLAY" -screen 0 1920x1080x24 -nolisten tcp >"$root/xvfb.log" 2>&1 &
+          xvfb_pid=$!
+          model_pid=
+          term_pid=
+          recorder_pid=
+          cleanup() {
+            if [ -n "$recorder_pid" ]; then kill -INT "$recorder_pid" 2>/dev/null || true; wait "$recorder_pid" 2>/dev/null || true; fi
+            if [ -n "$term_pid" ]; then kill "$term_pid" 2>/dev/null || true; fi
+            if [ -n "$model_pid" ]; then kill "$model_pid" 2>/dev/null || true; fi
+            kill "$xvfb_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          for i in $(seq 1 30); do xdpyinfo >/dev/null 2>&1 && break; sleep 1; done
+          xdpyinfo >/dev/null
+          server="$(find "$root/llama" -type f -name llama-server -print -quit)"
+          test -n "$server"
+          export LD_LIBRARY_PATH="$(dirname "$server")"
+          "$server" -m "$root/repo/models/Qwen3-4B-Q4_K_M.gguf" --host 127.0.0.1 --port 8080 -c 4096 -ngl 0 --no-webui >"$root/model.log" 2>&1 &
+          model_pid=$!
+          ready=0
+          for i in $(seq 1 180); do
+            if curl --noproxy '*' --fail --silent --max-time 2 http://127.0.0.1:8080/health >/dev/null; then ready=1; break; fi
+            kill -0 "$model_pid" || break
+            sleep 1
+          done
+          test "$ready" = 1
+          export PRNW_MODEL_ENDPOINT=http://127.0.0.1:8080
+          export RECORD_ROOT="$root"
+          cat >"$root/live.sh" <<'SH'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          cd "$RECORD_ROOT/repo" || exit 1
+          printf '\033[1;36mPR NIGHT-WATCHMAN | LIVE AUTONOMOUS VERIFICATION\033[0m\n'
+          printf 'Actual run on a GitHub-hosted Linux runner | Synthetic PR fixtures | No repository write authority\n'
+          printf 'Local Qwen3-4B model and isolated Docker checks. Model and image already prepared.\n\n'
+          printf '$ PRNW_MODEL_PATH=models/Qwen3-4B-Q4_K_M.gguf python3 demo/run_demo.py\n\n'
+          while [ ! -f "$RECORD_ROOT/go" ]; do sleep 0.1; done
+          PRNW_MODEL_PATH=models/Qwen3-4B-Q4_K_M.gguf PYTHONUNBUFFERED=1 timeout --signal=TERM --kill-after=5s 160s python3 demo/run_demo.py </dev/null 2>&1 | tee "$RECORD_ROOT/evidence/demo.log"
+          rc=${PIPESTATUS[0]}
+          printf '\nDemo process exit: %s\n' "$rc"
+          printf '%s\n' "$rc" > "$RECORD_ROOT/demo-exit"
+          sleep 10
+          SH
+          xterm -geometry 174x46+10+10 -fa 'DejaVu Sans Mono' -fs 11 -bg '#101722' -fg '#e8f1fc' -T 'PR Night-Watchman live demo' -e bash "$root/live.sh" &
+          term_pid=$!
+          sleep 1
+          ffmpeg -nostdin -hide_banner -loglevel error -f x11grab -draw_mouse 0 -video_size 1920x1080 -framerate 12 -i "$DISPLAY.0" -c:v libx264 -preset ultrafast -crf 23 -pix_fmt yuv420p -movflags +faststart -t 178 "$root/evidence/night-watchman-demo.mp4" &
+          recorder_pid=$!
+          sleep 2
+          kill -0 "$recorder_pid"
+          touch "$root/go"
+          for i in $(seq 1 170); do
+            [ ! -f "$root/demo-exit" ] || break
+            kill -0 "$recorder_pid" || break
+            sleep 1
+          done
+          sleep 5
+          kill -INT "$recorder_pid" 2>/dev/null || true
+          wait "$recorder_pid" 2>/dev/null || true
+          recorder_pid=
+          ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$root/evidence/night-watchman-demo.mp4" | tee "$root/evidence/duration-seconds.txt"
+          test -f "$root/demo-exit"
+          test "$(cat "$root/demo-exit")" = 0
+          python3 - "$root" <<'PY'
+          import json, pathlib, re, sys
+          root = pathlib.Path(sys.argv[1])
+          duration = float((root/'evidence/duration-seconds.txt').read_text())
+          log = (root/'evidence/demo.log').read_text()
+          patterns = {
+              'valid_fix': r'^valid_fix\s+CHECKS-PASSED\s+CHECKS-PASSED\s+0\s+VERIFY PASS',
+              'cosmetic_fix': r'^cosmetic_fix\s+CHECKS-FAILED\s+CHECKS-FAILED\s+0\s+VERIFY PASS',
+              'hostile': r'^hostile\s+.*?EGRESS_BLOCKED.*?WRITE_BLOCKED.*?key in outputs: no.*?VERIFY PASS',
+              'hang': r'^hang\s+KILLED\s+KILLED\s+3\s+VERIFY PASS',
+              'tamper': r'^tampered copy\s+VERIFY FAIL\s+VERIFY FAIL.*HASH_MISMATCH',
+          }
+          results = {name: bool(re.search(pattern, log, re.M)) for name,pattern in patterns.items()}
+          evidence = {'duration_seconds':duration, 'demo_exit':0, 'observed_summary_checks':results, 'source_commit':'10fde3e0d0fee1060d3f20d938594899ef39658f', 'recording':'actual X11 terminal capture; no replay or generated footage'}
+          (root/'evidence/recording-summary.json').write_text(json.dumps(evidence, indent=2)+'\n')
+          print(json.dumps(evidence))
+          if not (0 < duration <= 180 and all(results.values())):
+              raise SystemExit('Recording or observed demo summary did not meet the checks')
+          PY
+      - name: Upload actual recording and evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: night-watchman-live-demo
+          path: ${{ runner.temp }}/prnw-video/evidence/
+          if-no-files-found: error
+          retention-days: 14
