@@ -116,6 +116,9 @@ DEFAULT_REPO_ID = "KyLamportLogic/LamportLogic"   # a plain string; nothing cont
 TEST_REPO_ID = "synthetic/source"
 PRIVATE_ROOT = Path(os.environ.get("PNW_PILOT_TEST_PRIVATE_ROOT", "/Users/ky/pnw-task1/pilot-teststage/tmp"))
 
+# Round 2 (review11, owner decision F3): `run` requires --authorization. A natural sentence that avoids the summary's banned words.
+AUTHORIZATION_TEXT = "KyJahn authorised this synthetic replay on 2026-11-29 for the stated cut-off and N"
+
 SENT_TITLE = "LLSENTINEL_TITLE_7c1e"
 SENT_BODY = "LLSENTINEL_BODY_52ab"
 SENT_DIFF = "LLSENTINEL_DIFF_AB12"
@@ -473,7 +476,8 @@ class ReplayRun:
         self.results = self.base / "results"
         self.before = fingerprint(self.source.path)
         self.cp = pilot("run", "--source", self.source.path, "--cutoff", self.source.rec["cutoff"], "--n", self.n, "--policy",
-                        self.policy_path, "--results", self.results, "--repo-id", TEST_REPO_ID, env=self.env)
+                        self.policy_path, "--results", self.results, "--repo-id", TEST_REPO_ID,
+                        "--authorization", AUTHORIZATION_TEXT, env=self.env)
         self.after = fingerprint(self.source.path)
         return self
 
