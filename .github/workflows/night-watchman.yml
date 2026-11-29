@@ -1,0 +1,189 @@
+# Authored by ChatGPT GPT-6.2, 2026-11-28 (ET).
+# Cloud pilot only. Local judge CLI, supervisor, spec and Trap Pack remain unchanged.
+name: Night-Watchman (read-only PR verification)
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Open PR number in KyPython/pr-night-watchman
+        type: string
+        required: true
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize]
+
+# Public Git reads use no credentials; no repository token permissions are needed.
+permissions: {}
+
+jobs:
+  verify:
+    # Initial pilot only: owner-created same-repository PRs. Manual runs from main.
+    if: >-
+      github.repository == 'KyPython/pr-night-watchman' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == 'KyPython'))
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    env:
+      PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
+      EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      MODEL_SHA: 7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5
+      IMAGE: python@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b
+
+    steps:
+      - name: Fetch trusted supervisor and PR objects (no PR checkout)
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1
+          export GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
+          python3 - <<'PY'
+          import json, os, re, subprocess, urllib.request
+          from pathlib import Path
+
+          repo = "KyPython/pr-night-watchman"
+          url = "https://github.com/" + repo + ".git"
+          root = Path(os.environ["RUNNER_TEMP"]) / "prnw-cloud"
+          root.mkdir(mode=0o700)
+          number = os.environ["PR_NUMBER"]
+          if not re.fullmatch(r"[1-9][0-9]{0,9}", number):
+              raise SystemExit("Invalid PR number")
+          request = urllib.request.Request("https://api.github.com/repos/" + repo + "/pulls/" + number,
+              headers={"Accept": "application/vnd.github+json", "User-Agent": "PRNW-read-only"})
+          with urllib.request.urlopen(request, timeout=30) as response:
+              raw = response.read(2_000_001)
+          if len(raw) > 2_000_000:
+              raise SystemExit("PR metadata exceeds wrapper budget")
+          pr = json.loads(raw)
+          if (pr["number"] != int(number) or pr["state"] != "open" or pr["base"]["repo"]["full_name"] != repo
+              or pr["base"]["ref"] != "main" or pr["head"]["repo"]["full_name"] != repo
+              or pr["user"]["login"] != "KyPython"):
+              raise SystemExit("PR outside initial pilot scope")
+          base, head, trusted = pr["base"]["sha"], pr["head"]["sha"], os.environ["GITHUB_SHA"]
+          if not all(re.fullmatch(r"[0-9a-f]{40}", s) for s in (base, head, trusted)):
+              raise SystemExit("Invalid commit SHA")
+          if os.environ.get("EVENT_HEAD_SHA") and head != os.environ["EVENT_HEAD_SHA"]:
+              raise SystemExit("PR changed since trigger; rerun against current PR")
+          def git(path, *args):
+              return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", str(path), *args],
+                                    check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180).stdout
+          # Only the trusted main workflow commit is checked out on the host.
+          code = root / "trusted"
+          code.mkdir()
+          git(code, "init", "-q")
+          git(code, "fetch", "--no-tags", "--no-recurse-submodules", url, trusted)
+          git(code, "checkout", "--detach", trusted)
+          # The untrusted revision remains Git objects only, with no remote config,
+          # shallow clone, submodule initialization, worktree checkout or hook execution.
+          fixture = root / "fixture"
+          objects = fixture / "repo"
+          objects.mkdir(parents=True)
+          git(objects, "init", "-q")
+          git(objects, "fetch", "--no-tags", "--no-recurse-submodules", url, base, head)
+          for sha in (base, head):
+              if git(objects, "rev-parse", "--verify", sha + "^{commit}").decode().strip() != sha:
+                  raise SystemExit("Fetched revision mismatch")
+          meta = {"repo_id": repo, "number": int(number), "title": pr["title"], "author": pr["user"]["login"],
+                  "body": pr["body"] or "", "base": base, "head": head}
+          (fixture / "pr.json").write_text(json.dumps(meta), encoding="utf-8")
+          # Trusted operator policy, deliberately limited to static checks.
+          # The checks read the sandbox snapshot; neither imports nor executes PR code.
+          docs = """from pathlib import Path
+          files = [Path(n) for n in ('README.md','AGENT.md','SAFETY.md')]+list(Path('docs').rglob('*.md'))
+          assert files and all(p.is_file() and not p.is_symlink() and p.read_text(encoding='utf-8').strip() for p in files)
+          print('documentation UTF-8/nonempty check passed')
+          """
+          syntax = """import ast
+          from pathlib import Path
+          files = list(Path('src').rglob('*.py'))+list(Path('tests').rglob('*.py'))+list(Path('demo').rglob('*.py'))
+          assert files and all(not p.is_symlink() for p in files)
+          for p in files: ast.parse(p.read_bytes())
+          print('Python syntax check passed')
+          """
+          policy = {"policy_version":1,"allowed_repo_ids":[repo],"image":os.environ["IMAGE"],
+                    "limits":{"cpus":1,"memory":"512m","pids":64,"tmpfs_size":"64m","stdout_cap_bytes":65536,
+                              "step_timeout_s":30,"run_timeout_s":240,"max_model_calls":2,"max_tool_calls":4,
+                              "diff_max_bytes":200000,"model_timeout_s":120},
+                    "checks":[{"id":"documentation_check","argv":["python","-I","-B","-c",docs],"env":{},
+                               "applies_when":["docs/**","README.md","AGENT.md","SAFETY.md"],"timeout_s":30},
+                              {"id":"python_syntax","argv":["python","-I","-B","-c",syntax],"env":{},
+                               "applies_when":["src/**","tests/**","demo/**"],"timeout_s":30}]}
+          (root / "policy.json").write_text(json.dumps(policy), encoding="utf-8")
+          print("Fetched PR", number, "base", base, "head", head, "trusted CLI", trusted)
+          PY
+
+      - name: Prepare pinned local inference and sandbox
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/prnw-cloud"
+          docker pull "$IMAGE"
+          curl --fail --location --retry 2 --max-time 300 -o "$root/llama.tar.gz" https://github.com/ggml-org/llama.cpp/releases/download/b12831/llama-b12831-bin-ubuntu-arm64.tar.gz
+          echo "b74908b805aaba0abe39e9438af9a29935b4fafa3022c564c081a1513c66f05b  $root/llama.tar.gz" | sha256sum -c -
+          mkdir "$root/llama"
+          tar -xzf "$root/llama.tar.gz" -C "$root/llama"
+          curl --fail --location --retry 2 --max-time 480 -o "$root/model.gguf" https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf
+          echo "$MODEL_SHA  $root/model.gguf" | sha256sum -c -
+
+      - name: Run unchanged CLI and independently verify its trace
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/prnw-cloud"
+          mkdir -m 700 "$root/work" "$root/evidence"
+          server="$(find "$root/llama" -type f -name llama-server -print -quit)"
+          test -n "$server"
+          export LD_LIBRARY_PATH="$(dirname "$server")"
+          "$server" -m "$root/model.gguf" --host 127.0.0.1 --port 8080 -c 4096 -ngl 0 --no-webui > "$root/model.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+          ready=0
+          for i in $(seq 1 180); do
+            if curl --noproxy '*' --fail --silent --max-time 2 http://127.0.0.1:8080/health >/dev/null; then ready=1; break; fi
+            kill -0 "$pid" || break
+            sleep 1
+          done
+          test "$ready" = 1
+          export PYTHONPATH="$root/trusted/src" PRNW_MODEL_PATH="$root/model.gguf" PRNW_MODEL_ENDPOINT=http://127.0.0.1:8080 PRNW_WORK_DIR="$root/work"
+          # Never stream PR-controlled output as GitHub workflow commands.
+          set +e
+          python3 -m prnw run --pr "$root/fixture" --policy "$root/policy.json" --out "$root/out" </dev/null >"$root/cli.log" 2>&1
+          rc=$?
+          set -e
+          python3 - "$rc" <<'PY'
+          import json, os, re, shutil, subprocess, sys
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "prnw-cloud"
+          runs = list((root/"out"/"runs").glob("*/trace.jsonl"))
+          if len(runs) != 1:
+              raise SystemExit("Expected exactly one actual execution trace")
+          trace = runs[0]
+          report = trace.with_name("report.json")
+          shutil.copyfile(trace, root/"evidence"/"trace.jsonl")
+          if report.is_file(): shutil.copyfile(report, root/"evidence"/"report.json")
+          verify = subprocess.run([sys.executable,"-m","prnw","verify",str(trace)],capture_output=True,text=True,timeout=60)
+          result = json.loads(report.read_text()) if report.is_file() else {}
+          outcome = result.get("outcome") or result.get("terminal_state")
+          allowed = {"CHECKS-PASSED","CHECKS-FAILED","INCONCLUSIVE","ABORTED","KILLED","AUDIT_FAILED"}
+          safe_outcome = outcome if outcome in allowed else "UNKNOWN"
+          summary = {"cli_exit":int(sys.argv[1]),"outcome":safe_outcome,"verifier_exit":verify.returncode,
+                     "trace_sha256":__import__("hashlib").sha256(trace.read_bytes()).hexdigest()}
+          (root/"evidence"/"run-summary.json").write_text(json.dumps(summary,indent=2)+"\n")
+          print(json.dumps(summary))
+          # A trace verifier pass is not a successful check outcome.
+          if verify.returncode != 0 or int(sys.argv[1]) != 0 or safe_outcome != "CHECKS-PASSED":
+              raise SystemExit(1)
+          PY
+
+      - name: Retain evidence (including nonpassing outcomes)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: prnw-pr-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/prnw-cloud/evidence/
+          if-no-files-found: warn
+          retention-days: 1
