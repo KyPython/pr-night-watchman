@@ -204,11 +204,20 @@ def _docker(*a, timeout=300):
 
 
 def _container(world, scratch, image, tmpfs="rw,noexec,nosuid,size=256m", extra_env=(), args=("tsc", "packages/pkg-a"), read_only=True):
-    stage = scratch / "prnw"
+    return _docker(*_container_argv(world, _stage(world, scratch), tmpfs, extra_env, read_only), image, "/opt/prnw/run-check", *args)
+
+
+def _stage(world, scratch):
+    """Stage the wrapper and a manifest copy in a directory outside the fingerprinted tree (world.base)."""
+    stage = scratch / "prnw-stage"
     stage.mkdir(exist_ok=True)
     shutil.copy(p2.WRAPPER_SRC, stage / "run-check")
     (stage / "run-check").chmod(0o755)
     shutil.copy(world.manifest, stage / "manifest.sha256")
+    return stage
+
+
+def _container_argv(world, stage, tmpfs, extra_env, read_only):
     argv = ["run", "--rm", "--network=none", "--pull=never", "--cap-drop=ALL", "-u", "65534", "--memory=1g", "--pids-limit=256",
             "--tmpfs", "/tmp:" + tmpfs, "-v", "%s:/work:ro" % world.work, "-v", "%s:/opt/repo:ro" % world.opt,
             "-v", "%s:/opt/prnw:ro" % stage, "-e", "HOME=/tmp"]
@@ -216,7 +225,7 @@ def _container(world, scratch, image, tmpfs="rw,noexec,nosuid,size=256m", extra_
         argv.append("--read-only")
     for e in extra_env:
         argv += ["-e", e]
-    return _docker(*argv, image, "/opt/prnw/run-check", *args)
+    return argv
 
 
 @pytest.fixture
@@ -226,6 +235,7 @@ def img():
 
 def test_p13_container_success_under_the_real_sandbox_flags_writes_nothing_outside_tmp(world, scratch, img):
     p2.require_file(p2.WRAPPER_SRC, "the in-image wrapper")
+    _stage(world, scratch)
     before = world.fingerprint_readonly()
     cp = _container(world, scratch, img)
     assert cp.returncode == 0 and "TOOL_RAN tsc" in out(cp), ps.tail(cp)

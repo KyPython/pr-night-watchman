@@ -257,10 +257,20 @@ def _public_lock_project(scratch):
     return proj
 
 
-def _real_args(scratch, ref, lock_text=None):
-    proj = _public_lock_project(scratch)
+def _real_args(scratch, ref, lock_mutator=None, manifest_mutator=None):
+    proj = _public_lock_project(scratch)   # built once here; the lockfile may be altered via lock_mutator
+    lock_text = None
+    if lock_mutator is not None:
+        lock = json.loads((proj / "package-lock.json").read_text())
+        lock_mutator(lock)
+        lock_text = json.dumps(lock)
     s = ps.Synth(scratch / "realsrc")
-    files = {"package.json": (proj / "package.json").read_text(), "package-lock.json": lock_text or (proj / "package-lock.json").read_text()}
+    manifest = (proj / "package.json").read_text()
+    if manifest_mutator is not None:
+        pkg = json.loads(manifest)
+        manifest_mutator(pkg)
+        manifest = json.dumps(pkg)
+    files = {"package.json": manifest, "package-lock.json": lock_text or (proj / "package-lock.json").read_text()}
     s.commit(files, "Initial commit")
     pmv = subprocess.run([__import__("shutil").which("docker") or "docker", "run", "--rm", "--network=none", "--pull=never", ref, "npm", "--version"],
                          capture_output=True, text=True).stdout.strip()
@@ -296,10 +306,9 @@ def test_p10_real_build_records_digest_runs_isolated_and_resolves_a_dependency(s
 
 def test_p10_real_build_with_a_lockfile_the_install_rejects_fails_without_fallback(scratch, env):
     ref = p2.node_image()
-    proj = _public_lock_project(scratch)
-    lock = json.loads((proj / "package-lock.json").read_text())
-    lock["packages"][""]["dependencies"]["is-number"] = "6.0.0"   # lock and manifest disagree: `npm ci` must refuse
-    s, pmv, name, args = _real_args(scratch, ref, lock_text=json.dumps(lock))
+    def corrupt(pkg):
+        pkg["dependencies"]["is-number"] = "6.0.0"   # manifest asks 6.0.0, lock pins 7.0.0: `npm ci` must refuse (out of sync)
+    s, pmv, name, args = _real_args(scratch, ref, manifest_mutator=corrupt)
     cp = p2.run_py(p2.BUILD_IMAGE, *args, env=env, timeout=1500)
     rec = json.loads((scratch / "real" / "record.json").read_text()) if (scratch / "real" / "record.json").exists() else {}
     assert cp.returncode == 1, "a rejected lockfile must end the build FAILED (exit 1). %s" % ps.tail(cp)
