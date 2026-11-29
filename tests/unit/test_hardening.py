@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from harness import fixtures as fx
+from harness import lifelock
 from harness.runner import IMAGE
 
 pytestmark = pytest.mark.infra
@@ -244,7 +245,7 @@ def test_h6_the_kill_command_waits_for_a_run_that_has_not_written_its_pid_yet(tm
     from prnw import supervisor
     run_dir = tmp_path / "runs" / "run_x1"
     run_dir.mkdir(parents=True)
-    threading.Timer(0.4, lambda: (run_dir / "supervisor.pid").write_text(str(os.getpid()))).start()
+    threading.Timer(0.4, lambda: lifelock.hold_pid_file(run_dir / "supervisor.pid")).start()
     assert supervisor.kill_command(Namespace(out=str(tmp_path), run_id="run_x1")) == 0
     assert (run_dir / "kill.request").exists()
 

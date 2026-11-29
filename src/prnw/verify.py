@@ -7,11 +7,16 @@ trace; any unexpected shape is reported as MALFORMED_LINE.
 A hash chain without a key proves the file is internally consistent, not who wrote it. Anyone who rewrites a trace and
 recomputes every hash produces one that verifies, so the SHA-256 recorded for a trace elsewhere (requirement R14) is
 what pins it.
+
+R09: a trace whose envelope carries `prompt_sha256` (in `idempotency_inputs` or in `pins`) also gets the envelope pin
+consistency check (PIN_MISMATCH). A trace that carries it in neither place is a historical trace and is checked exactly as
+it always was.
 """
+import hashlib
 import json
 from dataclasses import dataclass
 
-from .canon import GENESIS, event_hash
+from .canon import GENESIS, canonical, event_hash
 
 TERMINAL_STATES = {"DONE", "ABORTED", "KILLED", "AUDIT_FAILED"}
 FAULT_STATES = {"ABORTED", "KILLED", "AUDIT_FAILED"}
@@ -103,6 +108,32 @@ def _check_outcome(idx, payload, st):
     return None
 
 
+TRIGGER_FIELDS = ("repo_id", "number", "base_sha", "head_sha", "head_tree_sha", "diff_sha256", "pr_metadata_sha256")
+
+
+def _check_pins(obj, st):
+    """R09 envelope pin consistency. Returns a failure or None. Applies only to a trace that carries prompt_sha256."""
+    inputs, pins = obj.get("idempotency_inputs"), obj.get("pins")
+    if not (isinstance(inputs, dict) and "prompt_sha256" in inputs) and not (isinstance(pins, dict) and "prompt_sha256" in pins):
+        return None
+    st["prompt_sha256"] = inputs.get("prompt_sha256") if isinstance(inputs, dict) else None
+    st["pinned"] = True
+    if not isinstance(inputs, dict) or not isinstance(pins, dict):
+        return _fail("PIN_MISMATCH", 0, "idempotency_inputs or pins is missing")
+    if ("prompt_sha256" in inputs) != ("prompt_sha256" in pins):
+        return _fail("PIN_MISMATCH", 0, "prompt_sha256 is in only one of idempotency_inputs and pins")
+    if inputs["prompt_sha256"] != pins["prompt_sha256"]:
+        return _fail("PIN_MISMATCH", 0, "prompt_sha256 differs between idempotency_inputs and pins")
+    if obj.get("idempotency_key") != hashlib.sha256(canonical(inputs)).hexdigest():
+        return _fail("PIN_MISMATCH", 0, "idempotency_key is not the SHA-256 of idempotency_inputs")
+    trigger = obj.get("trigger") if isinstance(obj.get("trigger"), dict) else {}
+    for key, value in inputs.items():
+        for source in (trigger, pins):
+            if key in source and source[key] != value:
+                return _fail("PIN_MISMATCH", 0, "idempotency_inputs.%s differs from the envelope field" % key)
+    return None
+
+
 def _check_line(idx, raw, st):
     try:
         obj = json.loads(raw)
@@ -126,7 +157,7 @@ def _check_line(idx, raw, st):
         return _fail("HASH_MISMATCH", idx, "event_hash does not match the line content")
     st["prev"], st["last"] = obj["event_hash"], idx
     if idx == 0:
-        return None
+        return _check_pins(obj, st)
 
     new_state = obj.get("state")
     if not isinstance(new_state, str) or not _transition_ok(st["state"], new_state):
@@ -147,6 +178,8 @@ def _check_line(idx, raw, st):
         if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
             return _fail("MALFORMED_LINE", idx, "applicable_check_ids is not a list of ids")
         st["applicable"] = list(ids)
+    if kind == "decision" and st.get("pinned") and "prompt_sha256" in payload and payload["prompt_sha256"] != st["prompt_sha256"]:
+        return _fail("PIN_MISMATCH", idx, "the decision's prompt_sha256 differs from the envelope's")
     if kind == "tool_result" and payload.get("evidence_kind") != "supplied_evidence":
         st["verification"].append(obj.get("event_id"))
     if kind == "outcome":

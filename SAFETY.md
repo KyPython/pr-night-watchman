@@ -65,6 +65,11 @@ Stated so that nobody relies on more than the code does.
   snapshot back under the audit output (R4-5).
 - **SIGKILL of the supervisor** leaves its run directory, its work directory and possibly a running container (R4-7).
   The kill command, a signal or a timeout cleans up; SIGKILL cannot.
+- **Process identity needs `flock`.** The kill command and the de-duplication check identify a live supervisor only by
+  the exclusive lock it holds on `supervisor.pid` for its whole life. On a filesystem that does not enforce `flock`
+  (some NFS or FUSE mounts), a live supervisor could read as gone, and leftover cleanup could then remove that run's
+  labelled container and work directory (R8-2, accepted by KyJahn on 2026-11-29; tested only on APFS). Keep `--out`
+  and the work directory on a local filesystem.
 - **A container runtime that recovers after its client was killed** could still create a container after cleanup
   (R5-7, inference, not reproduced).
 - **Diff hash and attributes.** With a `-diff` or `binary` attribute, `--binary` prints full-length index lines, so the

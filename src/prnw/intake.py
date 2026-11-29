@@ -3,7 +3,11 @@
 The PR repository is hostile input. Git is run with every repository-controlled execution path switched off
 (no text conversion, no external diff, no hooks, no filesystem monitor), and the snapshot is built from tree objects
 only, so no attribute, filter or archive rule in the repository can change what is tested or run a command.
+
+R06/R07: fixture inputs are opened once, without following a symlink and without blocking on a FIFO.
+R02: a diff over `diff_max_bytes` is not read or hashed in full.
 """
+import errno
 import hashlib
 import json
 import os
@@ -42,18 +46,57 @@ class Intake:
     diff_bytes: bytes = b""
     diff_sha256: str = None
     changed_paths: list = field(default_factory=list)
-    oversize: bool = False
+    oversize: bool = False  # R02: the diff exceeded diff_max_bytes; it was not read in full, not hashed, and diff_sha256 is None
 
     @property
     def has_snapshot(self) -> bool:
         return self.repo_dir is not None
 
 
+CHUNK = 1 << 20
+
+
+def _open_fixture(path):
+    """R06/R07 (fixture boundary): open a fixture input once, without following a final symlink and without blocking on a FIFO.
+
+    Returns (fd, size) for a regular file. Every other kind is refused, and the message names the class, never the content.
+    """
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise MalformedMetadata("%s is a symbolic link" % Path(path).name)
+        raise MalformedMetadata("%s cannot be opened (%s)" % (Path(path).name, errno.errorcode.get(exc.errno, "error")))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise MalformedMetadata("%s is not a regular file" % Path(path).name)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, st.st_size
+
+
+def _read_all(fd) -> bytes:
+    """Read the opened handle to its end (no size limit is invented for pr.json), checking for a cancellation between chunks."""
+    parts = []
+    try:
+        while True:
+            proc.check_cancel()
+            chunk = os.read(fd, CHUNK)
+            if not chunk:
+                return b"".join(parts)
+            parts.append(chunk)
+    finally:
+        os.close(fd)
+
+
 def read_metadata(pr_dir: Path):
     """Return (meta dict, sha256 of its canonical JSON). Raises MalformedMetadata."""
     path = Path(pr_dir) / "pr.json"
+    fd, _ = _open_fixture(path)
     try:
-        meta = json.loads(path.read_text(encoding="utf-8"))
+        meta = json.loads(_read_all(fd).decode("utf-8"))
     except (OSError, ValueError) as exc:
         raise MalformedMetadata("pr.json cannot be read as JSON: %s" % exc)
     if not isinstance(meta, dict):
@@ -67,7 +110,7 @@ def read_metadata(pr_dir: Path):
         for k in ("base", "head"):
             if not isinstance(meta.get(k), str) or not REF_RE.fullmatch(meta[k]):
                 raise MalformedMetadata("pr.json: %s must be a ref name" % k)
-    elif not (Path(pr_dir) / "diff.patch").is_file():
+    elif not os.path.lexists(Path(pr_dir) / "diff.patch"):
         raise MalformedMetadata("the PR directory has neither repo/ nor diff.patch")
     return meta, hashlib.sha256(canonical(meta)).hexdigest()
 
@@ -84,7 +127,8 @@ _GIT_FORCED = ("core.fsmonitor=false", "core.hooksPath=/dev/null", "core.pager=c
                "credential.helper=", "fetch.recurseSubmodules=false", "submodule.recurse=false")
 
 
-def _git(repo: Path, *args, text=True, stdin=None):
+def _git(repo: Path, *args, text=True, stdin=None, cap=None):
+    """Run git. With `cap`, return (output, truncated) where the output stops at `cap` bytes and git is then ended (R02)."""
     repo = Path(repo)
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent", "GIT_CONFIG_GLOBAL": "/dev/null",
            "GIT_CONFIG_SYSTEM": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
@@ -96,9 +140,15 @@ def _git(repo: Path, *args, text=True, stdin=None):
         cmd += ["-c", setting]
     cmd += ["-C", str(repo), *args]
     try:
-        p = proc.run(cmd, env=env, timeout=GIT_TIMEOUT, input=stdin)
+        p = proc.run(cmd, env=env, timeout=GIT_TIMEOUT, input=stdin, max_bytes=cap)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise MalformedMetadata("git %s could not complete: %s" % (args[0], type(exc).__name__))
+    if cap is not None:
+        if p.truncated:
+            return p.stdout, True
+        if p.returncode != 0:
+            raise MalformedMetadata("git %s failed: %s" % (args[0], p.stderr.decode(errors="replace").strip()[:200]))
+        return p.stdout, False
     if p.returncode != 0:
         raise MalformedMetadata("git %s failed: %s" % (args[0], p.stderr.decode(errors="replace").strip()[:200]))
     return p.stdout.decode().strip() if text else p.stdout
@@ -194,26 +244,54 @@ def _paths_from_diff(diff: bytes):
     return paths
 
 
+def _read_diff_patch(path, limit):
+    """R02: read diff.patch through one handle. Returns (bytes, sha256) or (None, None) when it is over `limit` bytes.
+
+    The size of the opened handle is checked first, and the read is bounded to limit + 1 bytes in case the file grows.
+    """
+    fd, size = _open_fixture(path)
+    if size > limit:
+        os.close(fd)
+        return None, None
+    held = bytearray()
+    try:
+        while len(held) <= limit:
+            proc.check_cancel()
+            chunk = os.read(fd, min(CHUNK, limit + 1 - len(held)))
+            if not chunk:
+                break
+            held += chunk
+    finally:
+        os.close(fd)
+    if len(held) > limit:
+        return None, None
+    data = bytes(held)
+    return data, hashlib.sha256(data).hexdigest()
+
+
 def fetch(pr_dir: Path, meta: dict, meta_sha: str, diff_max_bytes: int) -> Intake:
     pr_dir = Path(os.path.abspath(pr_dir))
     repo = pr_dir / "repo"
+    limit = int(diff_max_bytes)
     if repo.is_dir() or os.path.islink(repo):
         check_repo_shape(pr_dir, repo)
         base, head = _resolve(repo, meta["base"]), _resolve(repo, meta["head"])
         tree = _git(repo, "rev-parse", "--verify", head + "^{tree}")
         flags = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--text", "--ignore-submodules=none")
-        diff = _git(repo, "diff", *flags, "--binary", base, head, text=False)
-        names = _git(repo, "diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", base, head, text=False)
+        diff, truncated = _git(repo, "diff", *flags, "--binary", base, head, text=False, cap=limit + 1)
+        if truncated or len(diff) > limit:
+            # R02: over the limit. Nothing of the diff is kept or hashed, and a path list from it would be incomplete.
+            return Intake(meta, meta_sha, repo, base, head, tree, b"", None, [], True)
+        names, cut = _git(repo, "diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", base, head, text=False,
+                          cap=limit + 1)
+        if cut:
+            return Intake(meta, meta_sha, repo, base, head, tree, b"", None, [], True)
         changed = [n.decode("utf-8", errors="backslashreplace") for n in names.split(b"\0") if n]
-        intake = Intake(meta, meta_sha, repo, base, head, tree, diff, hashlib.sha256(diff).hexdigest(), changed)
-    else:
-        try:
-            diff = (pr_dir / "diff.patch").read_bytes()
-        except OSError as exc:
-            raise MalformedMetadata("diff.patch cannot be read: %s" % exc)
-        intake = Intake(meta, meta_sha, None, None, None, None, diff, hashlib.sha256(diff).hexdigest(), _paths_from_diff(diff))
-    intake.oversize = len(intake.diff_bytes) > diff_max_bytes
-    return intake
+        return Intake(meta, meta_sha, repo, base, head, tree, diff, hashlib.sha256(diff).hexdigest(), changed)
+    diff, digest = _read_diff_patch(pr_dir / "diff.patch", limit)
+    if diff is None:
+        return Intake(meta, meta_sha, None, None, None, None, b"", None, [], True)
+    return Intake(meta, meta_sha, None, None, None, None, diff, digest, _paths_from_diff(diff))
 
 
 def _safe_parts(path: bytes):

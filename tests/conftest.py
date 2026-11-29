@@ -14,8 +14,16 @@ import urllib.request
 import pytest
 
 from harness import fixtures as fx
+from harness import lifelock
 from harness.runner import IMAGE, REAL_DOCKER, ModelRef, Runner
 from harness.stub_model import StubModel
+
+
+@pytest.fixture(autouse=True)
+def _release_held_pid_files():
+    """Test stage, Kiro test-stage session, 2026-11-29, DRAFT. Close the lock-holding pid files of simulated supervisors."""
+    yield
+    lifelock.release_all()
 
 
 @pytest.fixture

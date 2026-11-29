@@ -2,6 +2,8 @@
 
 The model only proposes which permitted checks to run. Its output is data. Everything it returns is validated
 in code before anything is executed.
+
+R09: the request body is serialized once, and the SHA-256 of those bytes is the prompt fingerprint.
 """
 import json
 import threading
@@ -10,6 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import proc
 from .sandbox import Cancelled
 
 PROMPT_VERSION = "v2b"  # best kept variant on the dev set; v1 is the recorded baseline
@@ -84,15 +87,24 @@ def build_request(meta, changed_paths, diff_text, policy, version=None):
             "response_format": {"type": "json_schema", "json_schema": {"name": "plan", "schema": schema(ids)}}}
 
 
+def serialize(body) -> bytes:
+    """R09: the one serialization of the request body (UTF-8 `json.dumps`, unchanged). Its SHA-256 is `prompt_sha256`."""
+    return json.dumps(body).encode()
+
+
 def request_plan(endpoint, body, timeout_s, cancel):
-    """Return the model's raw reply text. Raises ModelUnavailable or Cancelled."""
+    """Return the model's raw reply text. Raises ModelUnavailable or Cancelled.
+
+    `body` is the bytes made by `serialize`, sent exactly as given (R09), or a dict, which is serialized here.
+    """
     if not endpoint:
         raise ModelUnavailable("no model endpoint is configured")
+    data = bytes(body) if isinstance(body, (bytes, bytearray)) else serialize(body)
     box, done = {}, threading.Event()
 
     def work():
         try:
-            req = urllib.request.Request(endpoint.rstrip("/") + "/v1/chat/completions", data=json.dumps(body).encode(),
+            req = urllib.request.Request(endpoint.rstrip("/") + "/v1/chat/completions", data=data,
                                          headers={"Content-Type": "application/json"})
             with _OPENER.open(req, timeout=timeout_s) as resp:
                 box["data"] = json.load(resp)
@@ -101,7 +113,8 @@ def request_plan(endpoint, body, timeout_s, cancel):
         finally:
             done.set()
 
-    threading.Thread(target=work, daemon=True).start()
+    # R10: the decision to start and the start are ordered against a CLI cancellation (proc.guarded_start); a signal is not.
+    proc.guarded_start(cancel, "model request", threading.Thread(target=work, daemon=True).start)
     deadline = time.monotonic() + timeout_s
     while not done.wait(0.05):
         if cancel.is_set():

@@ -99,16 +99,18 @@ def test_r09_changed_pr_text_alone_starts_a_new_run(runner, policy, make_stub):
 
 @pytest.mark.infra
 def test_r09_the_recorded_key_recomputes_from_its_recorded_inputs(runner, policy, make_stub):
+    # Changed by the test stage, 2026-11-28 (DRAFT), because docs/spec.md section 5 "Idempotency key" now says: "with exactly the keys
+    # `repo_id`, ..., `prompt_version`, `prompt_sha256`, `sandbox_image_digest`" (twelve keys; prompt_sha256 is also a pin field).
     pr = fx.build_pr(runner.tmp, "valid_fix")
     res = runner.run(pr.path, policy(), runner.stub_ref(make_stub()), shim="unavailable")
     env = res.envelope()
     inputs = env["idempotency_inputs"]
     assert sorted(inputs) == sorted(["repo_id", "number", "base_sha", "head_sha", "head_tree_sha", "diff_sha256",
-                                     "pr_metadata_sha256", "policy_sha256", "model_digest", "prompt_version", "sandbox_image_digest"])
+                                     "pr_metadata_sha256", "policy_sha256", "model_digest", "prompt_version", "prompt_sha256", "sandbox_image_digest"])
     assert env["idempotency_key"] == hashlib.sha256(canonical(inputs)).hexdigest()
     trig, pins = env["trigger"], env["pins"]
     assert all(inputs[k] == trig[k] for k in ("repo_id", "number", "base_sha", "head_sha", "head_tree_sha", "diff_sha256", "pr_metadata_sha256"))
-    assert all(inputs[k] == pins[k] for k in ("policy_sha256", "model_digest", "prompt_version", "sandbox_image_digest"))
+    assert all(inputs[k] == pins[k] for k in ("policy_sha256", "model_digest", "prompt_version", "prompt_sha256", "sandbox_image_digest"))
 
 
 @pytest.mark.infra

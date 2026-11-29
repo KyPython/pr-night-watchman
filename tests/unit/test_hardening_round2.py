@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from harness import fixtures as fx
+from harness import lifelock
 
 pytestmark = pytest.mark.infra
 
@@ -257,7 +258,7 @@ def _supervisor_ready(tmp_path, i):
     sup.run_id = "run_race%d" % i
     sup.run_dir = tmp_path / "runs" / sup.run_id
     sup.run_dir.mkdir(parents=True)
-    (sup.run_dir / "supervisor.pid").write_text(str(os.getpid()))
+    lifelock.hold_pid_file(sup.run_dir / "supervisor.pid")
     sup.cancel.path = str(sup.run_dir / "kill.request")
     sup.writer = TraceWriter(sup.run_dir / "trace.jsonl", {"run_id": sup.run_id})
     sup.say = lambda *_: None

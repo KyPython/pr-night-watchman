@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from harness import fixtures as fx
+from harness import lifelock
 from harness.runner import REAL_DOCKER, running_containers
 from harness.stub_model import plan
 
@@ -111,7 +112,7 @@ def test_r3_8_a_held_commit_lock_makes_the_kill_command_fail_instead_of_hang(tmp
     from prnw import supervisor
     run_dir = tmp_path / "runs" / "run_held"
     run_dir.mkdir(parents=True)
-    (run_dir / "supervisor.pid").write_text(str(os.getpid()))
+    lifelock.hold_pid_file(run_dir / "supervisor.pid")
     holder = open(run_dir / "commit.lock", "a+")
     fcntl.flock(holder, fcntl.LOCK_EX)
     box = {}
@@ -207,8 +208,8 @@ def test_r10_a_kill_ends_a_run_that_is_stalled_inside_a_docker_call(runner, poli
 
 # ---------- R16: nothing raw from the pull request under --out ----------
 
-AUDIT_NAMES = re.compile(r"^(trace\.jsonl|report\.json|supervisor\.pid|kill\.request|commit\.lock|[0-9a-f]{64}\.(json|lock)|"
-                         r"[0-9a-f]{64}\.json\.tmp\d+|report\.json\.tmp\d+)$")
+AUDIT_NAMES = re.compile(r"^(trace\.jsonl|report\.json|supervisor\.pid|kill\.request|commit\.lock|work_dir|[0-9a-f]{64}\.(json|lock)|"
+                         r"[0-9a-f]{64}\.json\.tmp\d+|report\.json\.tmp\d+|work_dir\.tmp\d+)$")
 
 
 def _raw_files(out):
@@ -320,7 +321,7 @@ def test_audit4_the_kill_command_returns_within_5_s_when_the_lock_is_slow_and_th
     monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ.get("PATH", ""))
     run_dir = tmp_path / "runs" / "run_slow"
     run_dir.mkdir(parents=True)
-    (run_dir / "supervisor.pid").write_text(str(os.getpid()))
+    lifelock.hold_pid_file(run_dir / "supervisor.pid")
     holder = open(run_dir / "commit.lock", "a+")
     fcntl.flock(holder, fcntl.LOCK_EX)
     threading.Timer(2.8, lambda: (fcntl.flock(holder, fcntl.LOCK_UN), holder.close())).start()
