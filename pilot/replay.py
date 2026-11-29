@@ -28,10 +28,14 @@ DEFAULT_REPO_ID = "KyLamportLogic/LamportLogic"
 PINNED_IMAGE_NAME = "python"
 PINNED_IMAGE_DIGEST = "sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b"
 PINNED_IMAGE = PINNED_IMAGE_NAME + "@" + PINNED_IMAGE_DIGEST
+SHELL_PROGRAMS = {"sh", "bash", "dash", "zsh", "ksh", "ash"}
+SHELL_SPLIT_RE = re.compile(r"[\s;&|()<>`$'\"{}=,]+")
 FORBIDDEN_PROGRAMS = {"git", "pnpm", "npm", "npx", "yarn", "node", "curl", "wget", "ssh", "gh"}
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 PR_SUBJECT_RE = re.compile(r"Merge pull request #(\d+) from ")
 CLEAN_CLEANUP = {"REMOVED_VERIFIED", "NONE_LAUNCHED", "NOT_CREATED"}
+CLEANUP_STATES = ["REMOVED_VERIFIED", "ABSENT_VERIFIED", "NONE_LAUNCHED", "NOT_CREATED", "REMAINING", "NOT_VERIFIED"]
+CLEANUP_UNCLEAN = {"REMAINING", "NOT_VERIFIED"}
 ROW_REQUIRED = ("pr_number", "run_id", "terminal_state", "outcome", "reason_codes", "applicable_check_ids", "selected_check_ids",
                 "applicable_not_run", "not_selected_check_ids", "executed", "runtime_s", "cleanup", "fixture_bytes", "ci_result",
                 "trace_path", "trace_sha256", "verify", "cites", "merge_authorization")
@@ -76,7 +80,7 @@ def write_text_atomic(path, text):
 
 def git_env():
     return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent", "GIT_CONFIG_GLOBAL": "/dev/null",
-            "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "file", "LC_ALL": "C"}
 
 
 def git(*args, cwd=None, check=True):
@@ -93,23 +97,23 @@ def git(*args, cwd=None, check=True):
 
 
 def is_inside_git_work_tree(path):
-    """True if `path` (or its nearest existing ancestor) lies inside any git work tree. Fails closed."""
+    """True if `path` (or its nearest existing ancestor) lies inside any git work tree, a .git directory or a bare repository
+    (symlinks resolved first). Fails closed."""
     p = Path(os.path.realpath(path))
     while not p.exists():
         p = p.parent
     p = p if p.is_dir() else p.parent
-    rc, out = _probe_git(p)
-    return rc is None or out
+    return _probe_git(p)
 
 
 def _probe_git(directory):
-    argv = ["git", "-C", str(directory), "rev-parse", "--is-inside-work-tree"]
+    """`rev-parse --git-dir` succeeds inside a work tree, inside a .git directory and inside a bare repository (the
+    `--is-inside-work-tree` probe prints false in the last two)."""
+    argv = ["git", "-C", str(directory), "rev-parse", "--git-dir"]
     p = subprocess.run(argv, env=git_env(), capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if p.returncode == 0:
-        return 0, p.stdout.strip() == "true"
-    if "dubious ownership" in p.stderr:
-        return None, True
-    return p.returncode, False
+        return True
+    return "dubious ownership" in p.stderr
 
 
 def require_sha(value, what):
@@ -146,9 +150,14 @@ def select_set(repo, cutoff, n):
     chosen = candidates[:n]
     last = chosen[-1]["sha"]
     chosen_shas = {c["sha"] for c in chosen}
-    selected, excluded = [], []
+    selected, excluded, seen_numbers = [], [], set()
     for m in merges:
-        if m["sha"] in chosen_shas:
+        if m["sha"] in chosen_shas and len(m["parents"]) > 2:
+            excluded.append({"merge_sha": m["sha"], "reason": "OCTOPUS_MERGE", "number": m["number"]})
+        elif m["sha"] in chosen_shas and m["number"] in seen_numbers:
+            excluded.append({"merge_sha": m["sha"], "reason": "DUPLICATE_PR_NUMBER", "number": m["number"]})
+        elif m["sha"] in chosen_shas:
+            seen_numbers.add(m["number"])
             p1, p2 = m["parents"][0], m["parents"][1]
             rc, out = git("-C", repo, "merge-base", "--all", p1, p2, check=False)
             bases = out.split()
@@ -178,21 +187,47 @@ def cmd_select(args):
 
 
 # ------------------------------------------------------------------ fixture (P02)
+def discard(path):
+    """Remove a directory this pilot created itself, whatever its permission bits."""
+    path = str(path)
+    if os.path.islink(path) or not os.path.exists(path):
+        return
+    for dirpath, dirnames, filenames in os.walk(path):
+        for name in dirnames + filenames:
+            q = os.path.join(dirpath, name)
+            if not os.path.islink(q):
+                os.chmod(q, os.lstat(q).st_mode | 0o200 | (0o100 if os.path.isdir(q) else 0))
+    os.chmod(path, 0o700)
+    shutil.rmtree(path, ignore_errors=True)
+
+
 def build_fixture(repo, selection, number, out, repo_id):
     entry = next((e for e in selection["selected"] if e["number"] == number), None)
     if entry is None:
         raise Refusal("USAGE", "PR #%d is not in the selection" % number)
-    out = Path(out)
+    out = Path(os.path.abspath(out))
+    repo = os.path.abspath(repo)
     if (out / "repo").exists() or (out / "pr.json").exists():
         raise Refusal("USAGE", "the fixture directory already holds a fixture; a fixture is never rewritten")
+    created_out = not out.exists()
     out.mkdir(parents=True, exist_ok=True)
     work = out / "repo"
-    git("init", "-q", "--template=", "-b", "unborn", str(work))
-    git("-C", work, "-c", "uploadpack.allowAnySHA1InWant=true", "-c", "protocol.file.allow=always", "fetch", "-q", "--no-tags",
-        str(repo), "%s:refs/heads/pr-head" % entry["head_sha"])
-    rc, _ = git("-C", work, "cat-file", "-e", entry["base_sha"] + "^{commit}", check=False)
-    if rc != 0:
-        raise Refusal("FIXTURE_INCOMPLETE", "the base commit is not in the fixture repository")
+    try:
+        git("init", "-q", "--template=", "-b", "unborn", str(work))
+        git("-C", work, "-c", "uploadpack.allowAnySHA1InWant=true", "-c", "protocol.file.allow=always", "fetch", "-q", "--no-tags",
+            "--", repo, "%s:refs/heads/pr-head" % entry["head_sha"])
+        rc, _ = git("-C", work, "cat-file", "-e", entry["base_sha"] + "^{commit}", check=False)
+        if rc != 0:
+            raise Refusal("FIXTURE_INCOMPLETE", "the base commit is not in the fixture repository")
+    except BaseException:
+        # a partial fixture must not block a retry
+        discard(work)
+        if created_out:
+            try:
+                out.rmdir()
+            except OSError:
+                pass
+        raise
     meta = {"repo_id": repo_id, "number": entry["number"], "title": entry["title"], "author": entry["author"],
             "body": entry["body"], "base": entry["base_sha"], "head": entry["head_sha"]}
     (out / "pr.json").write_text(dump_json(meta), encoding="utf-8")
@@ -235,10 +270,14 @@ def policy_violations(policy, repo_id):
         if not isinstance(argv, list):
             bad.append("POLICY_INVALID: check %s has no argv list" % cid)
             continue
-        for a in argv:
+        for i, a in enumerate(argv):
             if not isinstance(a, str):
                 bad.append("POLICY_INVALID: check %s argv holds a non-string" % cid)
                 continue
+            if i > 0 and isinstance(argv[0], str) and posixpath.basename(argv[0]).lower() in SHELL_PROGRAMS:
+                for tok in SHELL_SPLIT_RE.split(a):
+                    if tok and posixpath.basename(tok).lower() in FORBIDDEN_PROGRAMS:
+                        bad.append("FORBIDDEN_ARGV: check %s runs %s inside a shell string" % (cid, posixpath.basename(tok)))
             if posixpath.basename(a).lower() in FORBIDDEN_PROGRAMS:
                 bad.append("FORBIDDEN_ARGV: check %s names %s" % (cid, posixpath.basename(a)))
             elif a.startswith("/"):
@@ -271,6 +310,9 @@ def validate_rows(rows):
         for f in ROW_REQUIRED:
             if f not in r:
                 raise Refusal("ROW_FIELD_MISSING", "row for PR %s lacks the field %s" % (r.get("pr_number"), f))
+        ci = r["ci_result"]
+        if isinstance(ci, dict) and ci.get("status") == "KNOWN" and not str(ci.get("source") or "").strip():
+            raise Refusal("ROW_FIELD_MISSING", "row for PR %s has a KNOWN ci_result with no source" % r.get("pr_number"))
         if r["trace_sha256"] == "none" and not str(r.get("trace_missing_reason") or "").strip():
             raise Refusal("ROW_FIELD_MISSING", "row for PR %s has trace_sha256 none and no trace_missing_reason" % r["pr_number"])
 
@@ -325,7 +367,22 @@ def compute_aggregate(rows):
         c = r["cleanup"] if isinstance(r["cleanup"], dict) else {}
         return c.get("containers") not in CLEAN_CLEANUP or c.get("work_dir") not in CLEAN_CLEANUP
 
+    def states(field):
+        counts = {k: 0 for k in CLEANUP_STATES}
+        for r in rows:
+            c = r["cleanup"] if isinstance(r["cleanup"], dict) else {}
+            k = str(c.get(field))
+            counts[k] = counts.get(k, 0) + 1
+        return counts
+
+    baseline = {}
+    for r in rows:
+        for cid, code in (r.get("baseline_check_exit_codes") or {}).items():
+            if code not in (0, None):
+                baseline.setdefault(cid, set()).add(code)
     return {"attempts": n,
+            "cleanup_states": {"containers": states("containers"), "work_dir": states("work_dir")},
+            "baseline_failing_checks": {k: sorted(v) for k, v in sorted(baseline.items())},
             "outcome_counts": dict(Counter(r["outcome"] for r in rows)),
             "coverage": {"numerator": covered, "denominator": n},
             "omissions": {"count": omitted, "denominator": applicable, "rate": (omitted / applicable) if applicable else 0.0},
@@ -380,12 +437,16 @@ def render_summary(rows, agg, meta=None):
               "the %d most recent PR merge commits up to the cut-off, as selected" % meta["replayed_count"] if meta.get("cutoff_sha")
               else "the %d attempts listed here" % n),
           "NO THRESHOLD SET IN ADVANCE; the decision is KyJahn's judgement after reading this summary.",
-          "This summary lists which checks ran and their exit codes. It makes no statement about whether any PR should be merged "
-          "and does not compare against LamportLogic's CI.", ""]
+          "This summary lists which checks ran and their exit codes. It makes no statement about whether any PR should be merged." + (
+              " It does not compare against LamportLogic's CI." if agg["ci_comparison"] == "NOT_MEASURED" else
+              " CI results are recorded only for the PRs listed below, each with its stated source."), ""]
     if agg["ci_comparison"] == "NOT_MEASURED":
         L += ["CI COMPARISON NOT MEASURED", ""]
     else:
-        L += ["CI comparison per PR:"] + ["- #%s: %s" % (k, v) for k, v in agg["ci_agreement"].items()] + [""]
+        src = {str(r["pr_number"]): r["ci_result"].get("source") for r in rows if isinstance(r["ci_result"], dict)
+               and r["ci_result"].get("status") == "KNOWN"}
+        L += ["CI comparison per PR:"] + ["- #%s: %s%s" % (k, v, " (CI source: %s)" % src[k] if k in src else "")
+                                          for k, v in agg["ci_agreement"].items()] + [""]
     cov, om = agg["coverage"], agg["omissions"]
     L += ["## Counts", "Attempts: %d" % n,
           "Outcomes: %s" % ", ".join("%s %d of %d" % (k, v, n) for k, v in sorted(agg["outcome_counts"].items())),
@@ -394,7 +455,18 @@ def render_summary(rows, agg, meta=None):
           "BUDGET_EXCEEDED: %d of %d PRs." % (agg["budget_exceeded"], n),
           "NO_APPLICABLE_CHECKS: %d of %d PRs." % (agg["no_applicable_checks"], n),
           "Runtime: median %.3f s, maximum %.3f s." % (agg["runtime_median_s"], agg["runtime_max_s"]),
-          "Runs with a cleanup state other than removed: %d of %d." % (agg["cleanup_not_removed"], n), ""]
+          "Cleanup states of containers: %s." % ", ".join("%s %d" % kv for kv in agg["cleanup_states"]["containers"].items()),
+          "Cleanup states of work_dir: %s." % ", ".join("%s %d" % kv for kv in agg["cleanup_states"]["work_dir"].items()),
+          "Runs with a cleanup state of REMAINING or NOT_VERIFIED in either field: %d of %d." % (
+              sum(1 for r in rows if CLEANUP_UNCLEAN & {str((r["cleanup"] if isinstance(r["cleanup"], dict) else {}).get(f))
+                                                        for f in ("containers", "work_dir")}), n), ""]
+    if agg["baseline_failing_checks"]:
+        L += ["Recorded clean-tree baseline: %s exits non-zero on the clean tree, so a failure of it is not caused by the PR." % (
+            ", ".join("%s (exit %s)" % (k, "/".join(str(c) for c in v)) for k, v in agg["baseline_failing_checks"].items())), ""]
+    elif any(r.get("baseline_check_exit_codes") for r in rows):
+        L += ["Recorded clean-tree baseline: no check exits non-zero on the clean tree.", ""]
+    else:
+        L += ["Recorded clean-tree baseline: none supplied.", ""]
     if agg["failure_class_counts"]:
         L += ["Failure classes: %s" % ", ".join("%s %d" % kv for kv in sorted(agg["failure_class_counts"].items())), ""]
     if meta.get("selected") is not None:
@@ -555,7 +627,29 @@ def pilot_error_row(number, text):
             "verify": {"exit_code": None, "result": "NOT_RUN"}, "cites": [], "merge_authorization": False}
 
 
+def check_source(source):
+    """P01: a local directory only. Anything that could make git use the network or an external helper is refused."""
+    if not source or source.startswith("-"):
+        raise Refusal("SOURCE_REFUSED", "--source must be a local directory path and must not start with a dash")
+    if "://" in source or re.match(r"[^/]*:", source):
+        raise Refusal("SOURCE_REFUSED", "--source must be a local directory, not a URL or a host:path address")
+    if not os.path.isdir(source):
+        raise Refusal("SOURCE_REFUSED", "--source is not an existing local directory")
+    return os.path.abspath(source)
+
+
+def check_authorization(text):
+    """P04/P07: required, and checked against the summary's banned wording before any PR runs."""
+    if not text or not text.strip():
+        raise Refusal("AUTHORIZATION_MISSING", "run requires --authorization: who authorized the replay, when, which cut-off and N")
+    for pat in FORBIDDEN_WORDING:
+        if re.search(pat, text, re.I):
+            raise Refusal("AUTHORIZATION_WORDING", "the authorization text contains wording the summary may not carry (%r); "
+                          "reword it and run again before any PR is replayed" % pat)
+
+
 def cmd_run(args):
+    source = check_source(args.source)
     results = Path(os.path.abspath(args.results))
     if is_inside_git_work_tree(results):
         raise Refusal("RESULTS_DIR_IN_GIT_WORKTREE", "the results directory lies inside a git work tree; nothing was written")
@@ -572,6 +666,22 @@ def cmd_run(args):
     baseline = None
     if args.baseline:
         baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+    created = not results.exists()
+    try:
+        return run_replay(args, source, results, policy, policy_bytes, baseline)
+    except BaseException:
+        if (results / "rows.jsonl").exists():
+            raise  # the replay started: the record stays
+        # a refusal before the first PR leaves nothing behind
+        if created:
+            discard(results)
+        elif results.is_dir():
+            for child in results.iterdir():
+                discard(child)
+        raise
+
+
+def run_replay(args, source, results, policy, policy_bytes, baseline):
     results.mkdir(parents=True, mode=0o700, exist_ok=True)
     (results / "workdirs").mkdir(mode=0o700, exist_ok=True)
     policy_copy = results / "policy.json"
@@ -579,15 +689,21 @@ def cmd_run(args):
     policy_sha = sha256_bytes(policy_bytes)
     # The one command that names the source: a read-only mirror clone (P01).
     mirror = results / "mirror.git"
-    rc, _ = git("clone", "-q", "--mirror", "--no-hardlinks", args.source, str(mirror), check=False)
+    rc, _ = git("clone", "-q", "--mirror", "--no-hardlinks", "--", source, str(mirror), check=False)
     if rc != 0:
         raise Refusal("SOURCE_CLONE_FAILED", "the source repository could not be cloned")
     git("-C", mirror, "config", "--remove-section", "remote.origin", check=False)
     make_read_only(mirror)
     selection = select_set(mirror, args.cutoff, args.n)
+    check_authorization(args.authorization)
     write_text_atomic(results / "selection.json", dump_json(selection))
     timeout = float(policy.get("limits", {}).get("run_timeout_s", 600)) + 120
     rows, journal = [], results / "rows.jsonl"
+    with open(journal, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"record": "authorization", "authorization": args.authorization, "cutoff_sha": args.cutoff, "n": args.n,
+                            "repo_id": args.repo_id, "policy_sha256": policy_sha}, sort_keys=True) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
     for entry in selection["selected"]:
         number = entry["number"]
         pr_dir = results / ("pr-%d" % number)
@@ -688,7 +804,8 @@ def build_parser():
     r.add_argument("--results", required=True)
     r.add_argument("--repo-id", default=DEFAULT_REPO_ID)
     r.add_argument("--baseline", help="JSON {check_id: exit_code} from a recorded run of each check on the clean cut-off tree")
-    r.add_argument("--authorization", default="", help="who authorized this replay, when, which cut-off and N (recorded verbatim)")
+    r.add_argument("--authorization", default=None, help="REQUIRED: who authorized this replay, when, which cut-off and N "
+                                                          "(recorded verbatim, first, in rows.jsonl)")
     r.set_defaults(func=cmd_run)
     a = sub.add_parser("aggregate")
     a.add_argument("--rows", required=True)
