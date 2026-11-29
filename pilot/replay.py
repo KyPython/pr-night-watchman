@@ -660,6 +660,8 @@ def cmd_run(args):
     results = Path(os.path.abspath(args.results))
     if is_inside_git_work_tree(results):
         raise Refusal("RESULTS_DIR_IN_GIT_WORKTREE", "the results directory lies inside a git work tree; nothing was written")
+    if os.path.lexists(results) and not results.is_dir():
+        raise Refusal("RESULTS_DIR_NOT_EMPTY", "the results path already exists and is not a directory; it is left untouched")
     if results.exists() and any(results.iterdir()):
         raise Refusal("RESULTS_DIR_NOT_EMPTY", "the results directory is not empty; rows are never rewritten")
     policy_bytes = Path(args.policy).read_bytes()
@@ -673,7 +675,7 @@ def cmd_run(args):
     baseline = None
     if args.baseline:
         baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
-    created = not results.exists()
+    created = not os.path.lexists(results)
     try:
         return run_replay(args, source, results, policy, policy_bytes, baseline)
     except BaseException:
