@@ -1,4 +1,5 @@
-# Authored by ChatGPT GPT-6.2, 2026-11-28 (ET).
+# Authored by ChatGPT GPT-6.2, 2026-11-28 (ET). Review fixes A-1 (merge-base diff) and A-2 (14-day evidence retention)
+# applied by the Kiro agent, 2026-11-29, at KyJahn's direction (review: pnw-task1/review10/review.md).
 # Cloud pilot only. Local judge CLI, supervisor, spec and Trap Pack remain unchanged.
 name: Night-Watchman (read-only PR verification)
 
@@ -87,8 +88,13 @@ jobs:
           for sha in (base, head):
               if git(objects, "rev-parse", "--verify", sha + "^{commit}").decode().strip() != sha:
                   raise SystemExit("Fetched revision mismatch")
+          # Diff from the merge base, as GitHub shows a PR, so a PR that is behind main is not judged on the reverse
+          # of other changes (review finding A-1).
+          merge_base = git(objects, "merge-base", base, head).decode().strip()
+          if not re.fullmatch(r"[0-9a-f]{40}", merge_base):
+              raise SystemExit("No merge base")
           meta = {"repo_id": repo, "number": int(number), "title": pr["title"], "author": pr["user"]["login"],
-                  "body": pr["body"] or "", "base": base, "head": head}
+                  "body": pr["body"] or "", "base": merge_base, "head": head}
           (fixture / "pr.json").write_text(json.dumps(meta), encoding="utf-8")
           # Trusted operator policy, deliberately limited to static checks.
           # The checks read the sandbox snapshot; neither imports nor executes PR code.
@@ -113,7 +119,7 @@ jobs:
                               {"id":"python_syntax","argv":["python","-I","-B","-c",syntax],"env":{},
                                "applies_when":["src/**","tests/**","demo/**"],"timeout_s":30}]}
           (root / "policy.json").write_text(json.dumps(policy), encoding="utf-8")
-          print("Fetched PR", number, "base", base, "head", head, "trusted CLI", trusted)
+          print("Fetched PR", number, "base", base, "merge base", merge_base, "head", head, "trusted CLI", trusted)
           PY
 
       - name: Prepare pinned local inference and sandbox
@@ -186,4 +192,4 @@ jobs:
           name: prnw-pr-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/prnw-cloud/evidence/
           if-no-files-found: warn
-          retention-days: 1
+          retention-days: 14
